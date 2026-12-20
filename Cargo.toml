@@ -1,0 +1,70 @@
+[package]
+name = "nuo-desktop"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+description = "Native GPU-accelerated desktop workbench for Nuo"
+
+[[bin]]
+name = "nuo-desktop"
+path = "src/main.rs"
+
+[dependencies]
+# Desktop owns local execution and remote Wire attachment.
+futures = "0.3"
+tokio-util = { version = "0.7", features = ["codec"] }
+netune = { git = "https://github.com/ming2k/netune.git", tag = "v0.1.4" }
+nuo-workspace = { path = "../nuo-agent/crates/nuo-workspace", features = ["local"] }
+nuo-authorization = { path = "../nuo-agent/crates/nuo-authorization" }
+nuo-context = { path = "../nuo-agent/crates/nuo-context" }
+nuo-tool-execution = { path = "../nuo-agent/crates/nuo-tool-execution" }
+nuo-agent = { path = "../nuo-agent/crates/nuo-agent" }
+nuo-host = { path = "../nuo-lib/crates/nuo-host", features = ["clipboard", "websocket"] }
+nuo-protocol = { path = "../nuo-lib/crates/nuo-protocol", features = ["wire"] }
+nuo-model-wire = { path = "../nuo-lib/crates/nuo-model-wire" }
+
+# Optics native GPU 2D/UI stack (Linux/Wayland primary target for M0/M1)
+optics-app = { path = "../../optics/crates/optics-app" }
+optics-ui = { path = "../../optics/crates/optics-ui" }
+optics-window = { path = "../../optics/crates/optics-window" }
+
+async-trait = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+optics-build = { path = "../../optics/crates/optics-build" }
+
+[dev-dependencies]
+nuo-host = { path = "../nuo-lib/crates/nuo-host", features = ["test-path-override"] }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+print_stdout = "allow"
+print_stderr = "allow"
+
+[profile.dev]
+debug = 1
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,746 @@
+//! Unified Wire-only backend connection manager (`[INV-DESK-01]`).
+
+pub mod bridge;
+pub mod local;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+mod wire;
+use nuo_protocol::{
+    AgentRequest, AgentResponse, ControlRequest, MonitorAction, MonitorEvent, MonitoredThread,
+    PermissionDecision, PluginActionReport, PluginInventory, PluginKind, QueuedMessage,
+    ThreadFilter, ThreadInitOptions, ThreadTarget,
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use wire::{Command, Socket};
+
+use crate::backend::local::LocalOrchestrator;
+use crate::platform::store::DesktopThreadStore;
+use crate::state::{ActiveBackendKind, PluginSummary, StartupMode, ThreadItem, UiEvent};
+
+/// Active Wire connection metadata returned on successful connect.
+#[derive(Debug, Clone)]
+pub struct ConnectedInfo {
+    pub kind: ActiveBackendKind,
+    pub endpoint: String,
+}
+
+/// Callback invoked by background tasks to wake the UI main thread (coalesced
+/// by [`bridge::BackendBridge`]).
+pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
+
+/// Owns either the in-process monolithic [`LocalOrchestrator`] (default) OR an
+/// active Wire client link to an external/remote `nuo-server`.
+pub struct BackendManager {
+    local: Option<LocalOrchestrator>,
+    req_tx: Option<mpsc::Sender<Command>>,
+    pump_task: Option<JoinHandle<()>>,
+    active_kind: Option<ActiveBackendKind>,
+}
+
+impl BackendManager {
+    pub fn new() -> Self {
+        Self {
+            local: None,
+            req_tx: None,
+            pump_task: None,
+            active_kind: None,
+        }
+    }
+
+    /// Disconnect any existing backend and connect according to `mode`.
+    pub async fn connect(
+        &mut self,
+        mode: StartupMode,
+        event_tx: Option<bridge::UiSender>,
+        on_wake: WakeFn,
+    ) -> Result<ConnectedInfo, String> {
+        self.disconnect().await;
+
+        match mode {
+            StartupMode::Local => {
+                let store = DesktopThreadStore::open_default();
+                let orch = LocalOrchestrator::start(store, event_tx, on_wake);
+                let endpoint = orch.endpoint_label();
+                self.local = Some(orch);
+                self.active_kind = Some(ActiveBackendKind::Local);
+                Ok(ConnectedInfo {
+                    kind: ActiveBackendKind::Local,
+                    endpoint,
+                })
+            }
+            mode => {
+                let (kind, remote) = match mode {
+                    StartupMode::Remote { url, token } => {
+                        let token = token
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| std::env::var("NUO_TOKEN").ok());
+                        (
+                            ActiveBackendKind::Remote,
+                            Some(nuo_host::websocket::RemoteServer::parse(&url, token)?),
+                        )
+                    }
+                    _ => (ActiveBackendKind::LocalDaemon, None),
+                };
+                let (endpoint, socket, hello) = Socket::open(remote).await?;
+                let (tx, rx) = mpsc::channel(128);
+                self.req_tx = Some(tx);
+                self.active_kind = Some(kind);
+                self.pump_task = Some(tokio::spawn(socket.pump(rx, hello, event_tx, on_wake)));
+                Ok(ConnectedInfo { kind, endpoint })
+            }
+        }
+    }
+
+    async fn send_control(&self, request: ControlRequest) -> Result<Option<String>, String> {
+        let Some(req_tx) = self.req_tx.as_ref() else {
+            return Err("not connected to any Nuo backend".to_string());
+        };
+        let deadline = if matches!(request, ControlRequest::PurgeThreads { .. }) {
+            std::time::Duration::from_secs(600)
+        } else {
+            wire::DEADLINE
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        req_tx
+            .try_send(Command::Control { request, reply_tx })
+            .map_err(|e| format!("Wire queue: {e}"))?;
+        tokio::time::timeout(deadline, reply_rx)
+            .await
+            .map_err(|_| "control reply timed out")?
+            .map_err(|_| "Wire control reply dropped")?
+    }
+
+    /// Execute ADR-0011 session-free `ControlRequest::QueryPluginInventory`.
+    pub async fn query_plugin_inventory(&self) -> Result<Vec<PluginSummary>, String> {
+        if self.local.is_some() {
+            return Ok(Vec::new());
+        }
+        let payload = self
+            .send_control(ControlRequest::QueryPluginInventory)
+            .await?
+            .ok_or_else(|| "QueryPluginInventory returned empty payload".to_string())?;
+        let inventory: PluginInventory = serde_json::from_str(&payload)
+            .map_err(|err| format!("invalid PluginInventory JSON: {err}"))?;
+        Ok(PluginSummary::from_inventory(&inventory))
+    }
+
+    /// Execute an ADR-0011 session-free plugin lifecycle control verb.
+    pub async fn run_plugin_action(
+        &self,
+        request: ControlRequest,
+    ) -> Result<(String, Vec<PluginSummary>), String> {
+        let payload = self
+            .send_control(request)
+            .await?
+            .ok_or_else(|| "plugin lifecycle RPC returned empty payload".to_string())?;
+        let report: PluginActionReport = serde_json::from_str(&payload)
+            .map_err(|err| format!("invalid PluginActionReport JSON: {err}"))?;
+        Ok((
+            report.summary,
+            PluginSummary::from_inventory(&report.inventory),
+        ))
+    }
+
+    pub async fn approve_plugin(
+        &self,
+        kind: PluginKind,
+        id: String,
+    ) -> Result<(String, Vec<PluginSummary>), String> {
+        self.run_plugin_action(ControlRequest::ApprovePlugin { kind, id })
+            .await
+    }
+
+    pub async fn revoke_plugin(
+        &self,
+        kind: PluginKind,
+        id: String,
+    ) -> Result<(String, Vec<PluginSummary>), String> {
+        self.run_plugin_action(ControlRequest::RevokePlugin { kind, id })
+            .await
+    }
+
+    pub async fn reload_plugins(
+        &self,
+        kind: PluginKind,
+    ) -> Result<(String, Vec<PluginSummary>), String> {
+        self.run_plugin_action(ControlRequest::ReloadPlugins { kind })
+            .await
+    }
+
+    pub async fn install_plugin(
+        &self,
+        source: String,
+    ) -> Result<(String, Vec<PluginSummary>), String> {
+        self.run_plugin_action(ControlRequest::InstallPlugin {
+            source,
+            force: false,
+        })
+        .await
+    }
+
+    pub async fn uninstall_plugin(
+        &self,
+        kind: PluginKind,
+        id: String,
+    ) -> Result<(String, Vec<PluginSummary>), String> {
+        self.run_plugin_action(ControlRequest::UninstallPlugin {
+            kind,
+            id,
+            force: false,
+        })
+        .await
+    }
+
+    /// List threads across workspaces (local desktop store or remote `nuo-server`).
+    pub async fn list_threads(&self) -> Result<Vec<ThreadItem>, String> {
+        if self.local.is_some() {
+            return Ok(DesktopThreadStore::open_default().list());
+        }
+        let payload = self
+            .send_control(ControlRequest::ListThreads {
+                filter: ThreadFilter::all(),
+            })
+            .await?
+            .ok_or_else(|| "ListThreads returned empty payload".to_string())?;
+        let rows: Vec<MonitoredThread> = serde_json::from_str(&payload)
+            .map_err(|err| format!("invalid ListThreads JSON: {err}"))?;
+        Ok(rows.into_iter().map(project_thread_item).collect())
+    }
+
+    /// Create and subscribe to a brand-new thread in `project` with optional `role`.
+    pub async fn create_thread(
+        &mut self,
+        project: String,
+        role: Option<String>,
+    ) -> Result<(), String> {
+        if let Some(local) = self.local.as_mut() {
+            return local.create_thread(project, None).await;
+        }
+        let Some(req_tx) = self.req_tx.as_ref() else {
+            return Err("not connected to any Nuo backend".to_string());
+        };
+        let options = role.map(|role_id| ThreadInitOptions {
+            role: Some(role_id),
+            ..ThreadInitOptions::default()
+        });
+        req_tx
+            .try_send(Command::Subscribe {
+                target: ThreadTarget::New { options },
+                project: Some(PathBuf::from(project)),
+            })
+            .map_err(|e| format!("Wire queue: {e}"))
+    }
+
+    /// Subscribe to an existing thread by id.
+    pub async fn select_thread(&mut self, thread_id: String) -> Result<(), String> {
+        if let Some(local) = self.local.as_mut() {
+            return local.select_thread(thread_id).await;
+        }
+        let Some(req_tx) = self.req_tx.as_ref() else {
+            return Err("not connected to any Nuo backend".to_string());
+        };
+        req_tx
+            .try_send(Command::Subscribe {
+                target: ThreadTarget::Attach {
+                    id: Some(thread_id),
+                },
+                project: None,
+            })
+            .map_err(|e| format!("Wire queue: {e}"))
+    }
+
+    /// Delete a thread.
+    pub async fn delete_thread(&mut self, thread_id: String) -> Result<(), String> {
+        if let Some(local) = self.local.as_mut() {
+            return local.delete_thread(thread_id).await;
+        }
+        // Delete exactly the named thread, including dormant history. Killing
+        // a driver is not a durable delete and can race a queued DeleteThread.
+        let payload = self
+            .send_control(ControlRequest::PurgeThreads {
+                filter: None,
+                ids: vec![thread_id],
+            })
+            .await?
+            .ok_or("missing purge report")?;
+        let report: nuo_protocol::ThreadRemovalReport =
+            serde_json::from_str(&payload).map_err(|err| format!("invalid purge report: {err}"))?;
+        if let Some(skip) = report.skipped.first() {
+            return Err(format!("cannot delete {}: {}", skip.thread_id, skip.reason));
+        }
+        match (report.removed, report.already_gone) {
+            (1, 0) | (0, 1) => Ok(()),
+            _ => Err("unexpected result for single-thread deletion".into()),
+        }
+    }
+
+    /// Submit a user prompt to `thread_id`.
+    pub async fn send_prompt(&mut self, thread_id: String, text: String) -> Result<(), String> {
+        if let Some(local) = self.local.as_mut() {
+            return local.send_prompt(&thread_id, text).await;
+        }
+        let Some(req_tx) = self.req_tx.as_ref() else {
+            return Err("not connected to any Nuo backend".to_string());
+        };
+        req_tx
+            .try_send(Command::Request {
+                thread_id: Some(thread_id),
+                request: AgentRequest::Prompt {
+                    text,
+                    images: Vec::new(),
+                    sent_at_ms: None,
+                },
+            })
+            .map_err(|e| format!("Wire queue: {e}"))
+    }
+
+    fn send_request(&self, thread_id: Option<String>, request: AgentRequest) -> Result<(), String> {
+        let Some(req_tx) = self.req_tx.as_ref() else {
+            return Err("not connected to any Nuo backend".to_string());
+        };
+        req_tx
+            .try_send(Command::Request { thread_id, request })
+            .map_err(|e| format!("Wire queue: {e}"))
+    }
+
+    /// Re-read the authoritative follow-up queue for a Wire thread.
+    pub fn queue_snapshot(&self, thread_id: String) -> Result<(), String> {
+        if self.local.is_some() {
+            return Ok(());
+        }
+        self.send_request(
+            Some(thread_id.clone()),
+            AgentRequest::QueueSnapshot { thread_id },
+        )
+    }
+
+    /// Enqueue a follow-up message into a running thread (server-owned queue).
+    pub fn follow_up(&self, thread_id: String, text: String) -> Result<(), String> {
+        let message = QueuedMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            text,
+            display_text: None,
+            images: Vec::new(),
+            sent_at_ms: None,
+        };
+        if self.local.is_some() {
+            return Err("local follow-ups are queued client-side".to_string());
+        }
+        self.send_request(
+            Some(thread_id.clone()),
+            AgentRequest::FollowUp { thread_id, message },
+        )
+    }
+
+    pub fn remove_queued(&self, thread_id: String, input_id: String) -> Result<(), String> {
+        if self.local.is_some() {
+            return Ok(());
+        }
+        self.send_request(
+            Some(thread_id.clone()),
+            AgentRequest::QueueRemove {
+                thread_id,
+                input_id,
+            },
+        )
+    }
+
+    pub fn clear_queue(&self, thread_id: String) -> Result<(), String> {
+        if self.local.is_some() {
+            return Ok(());
+        }
+        self.send_request(
+            Some(thread_id.clone()),
+            AgentRequest::QueueClear { thread_id },
+        )
+    }
+
+    pub fn set_queue_paused(&self, thread_id: String, paused: bool) -> Result<(), String> {
+        if self.local.is_some() {
+            return Ok(());
+        }
+        self.send_request(
+            Some(thread_id.clone()),
+            AgentRequest::QueuePaused { thread_id, paused },
+        )
+    }
+
+    /// Forward a typed slash command to the active Wire thread.
+    pub fn slash_command(&self, thread_id: String, text: String) -> Result<(), String> {
+        if self.local.is_some() {
+            return Err("slash commands are not supported by the local backend".to_string());
+        }
+        self.send_request(Some(thread_id), AgentRequest::SlashCommand(text))
+    }
+
+    /// Ask the server for composer completions for the given text/cursor.
+    pub fn complete_composer(
+        &self,
+        thread_id: Option<String>,
+        request_id: u64,
+        text: String,
+        cursor: usize,
+    ) -> Result<(), String> {
+        if self.local.is_some() {
+            return Ok(());
+        }
+        self.send_request(
+            thread_id,
+            AgentRequest::CompleteComposer {
+                request_id,
+                text,
+                cursor,
+            },
+        )
+    }
+
+    /// Toggle a model favorite in the provider picker.
+    pub fn toggle_favorite(&mut self, model: String) -> Result<(), String> {
+        if let Some(local) = self.local.as_mut() {
+            local.toggle_favorite(model);
+            return Ok(());
+        }
+        self.send_request(None, AgentRequest::ToggleFavorite { id: model })
+    }
+
+    /// Ask a Wire server to refresh provider model catalogs.
+    pub fn refresh_provider_models(&mut self) -> Result<(), String> {
+        if let Some(local) = self.local.as_ref() {
+            local.refresh_provider_picker();
+            return Ok(());
+        }
+        self.send_request(None, AgentRequest::RefreshProviderModels)
+    }
+
+    /// Rename a thread (local store or Wire `RenameThread`).
+    pub async fn rename_thread(&mut self, id: String, title: Option<String>) -> Result<(), String> {
+        if let Some(local) = self.local.as_ref() {
+            return local.rename_thread(id, title);
+        }
+        self.send_request(Some(id.clone()), AgentRequest::RenameThread { id, title })
+    }
+
+    /// Switch the active thread's provider/model via `AgentRequest::SwitchConnection`.
+    pub fn switch_model(
+        &self,
+        thread_id: String,
+        provider: String,
+        model: String,
+    ) -> Result<(), String> {
+        let Some(req_tx) = self.req_tx.as_ref() else {
+            return Err("not connected to any Nuo backend".to_string());
+        };
+        req_tx
+            .try_send(Command::Request {
+                thread_id: Some(thread_id),
+                request: AgentRequest::SwitchConnection {
+                    provider,
+                    model,
+                    api_key: None,
+                    base_url: None,
+                },
+            })
+            .map_err(|e| format!("Wire queue: {e}"))
+    }
+
+    /// Interrupt an active round on `thread_id`.
+    pub async fn interrupt_round(&self, thread_id: String) -> Result<(), String> {
+        if let Some(local) = self.local.as_ref() {
+            local.interrupt();
+            return Ok(());
+        }
+        let _ = self
+            .send_control(ControlRequest::Interrupt { thread_id })
+            .await?;
+        Ok(())
+    }
+
+    /// Answer a human-in-the-loop permission confirmation checkpoint.
+    pub fn resolve_permission(
+        &self,
+        thread_id: String,
+        request_id: String,
+        decision: PermissionDecision,
+    ) -> Result<(), String> {
+        if let Some(local) = self.local.as_ref() {
+            return local.reply_permission(request_id, decision, None);
+        }
+        let Some(req_tx) = self.req_tx.as_ref() else {
+            return Err("not connected to any Nuo backend".to_string());
+        };
+        req_tx
+            .try_send(Command::Request {
+                thread_id: Some(thread_id),
+                request: AgentRequest::PermissionReply {
+                    request_id,
+                    decision,
+                    parent_call_id: None,
+                },
+            })
+            .map_err(|e| format!("Wire queue: {e}"))
+    }
+
+    /// Answer an `ask_user` interactive question prompt.
+    pub fn answer_question(
+        &self,
+        thread_id: String,
+        request_id: String,
+        answers: Vec<Vec<String>>,
+    ) -> Result<(), String> {
+        if let Some(local) = self.local.as_ref() {
+            return local.reply_user_question(request_id, answers);
+        }
+        let Some(req_tx) = self.req_tx.as_ref() else {
+            return Err("not connected to any Nuo backend".to_string());
+        };
+        req_tx
+            .try_send(Command::Request {
+                thread_id: Some(thread_id),
+                request: AgentRequest::UserQuestionReply {
+                    request_id,
+                    answers,
+                    parent_call_id: None,
+                },
+            })
+            .map_err(|e| format!("Wire queue: {e}"))
+    }
+
+    /// Answer an interactive command's stdin prompt (`AgentRequest::StdinReply`).
+    pub fn reply_stdin(
+        &self,
+        thread_id: String,
+        request_id: String,
+        text: String,
+    ) -> Result<(), String> {
+        if let Some(local) = self.local.as_ref() {
+            return local.reply_stdin(request_id, Some(text));
+        }
+        let Some(req_tx) = self.req_tx.as_ref() else {
+            return Err("not connected to any Nuo backend".to_string());
+        };
+        req_tx
+            .try_send(Command::Request {
+                thread_id: Some(thread_id),
+                request: AgentRequest::StdinReply {
+                    request_id,
+                    text,
+                    parent_call_id: None,
+                },
+            })
+            .map_err(|e| format!("Wire queue: {e}"))
+    }
+
+    /// Drop the active Wire link or shut down the in-process local orchestrator.
+    pub async fn disconnect(&mut self) {
+        self.req_tx = None;
+        if let Some(mut task) = self.pump_task.take()
+            && tokio::time::timeout(std::time::Duration::from_secs(1), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(local) = self.local.take() {
+            local.shutdown().await;
+        }
+        self.active_kind = None;
+    }
+}
+
+fn project_thread_item(row: MonitoredThread) -> ThreadItem {
+    let title = row
+        .title
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| (!row.overview.trim().is_empty()).then_some(row.overview))
+        .unwrap_or_else(|| "Untitled thread".to_string());
+    ThreadItem {
+        id: row.id,
+        title,
+        workspace: row.project_root,
+        status: format!("{:?}", row.status),
+        message_count: row.message_count,
+        updated_at: row.updated_at,
+    }
+}
+
+pub(crate) fn send_and_wake(tx: &bridge::UiSender, event: UiEvent, on_wake: &WakeFn) {
+    tx.send(event, on_wake);
+}
+
+fn forward_monitor_event(tx: &bridge::UiSender, event: MonitorEvent, on_wake: &WakeFn) {
+    match event {
+        MonitorEvent::Snapshot(snap) => {
+            let items = snap.threads.into_iter().map(project_thread_item).collect();
+            send_and_wake(tx, UiEvent::ThreadsLoaded(items), on_wake);
+        }
+        MonitorEvent::ThreadAdded(row) | MonitorEvent::ThreadUpdated(row) => {
+            send_and_wake(
+                tx,
+                UiEvent::ThreadUpserted(project_thread_item(row)),
+                on_wake,
+            );
+        }
+        MonitorEvent::ThreadRemoved { thread_id } => {
+            send_and_wake(tx, UiEvent::ThreadRemoved(thread_id), on_wake);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn forward_agent_response(
+    tx: &bridge::UiSender,
+    response: AgentResponse,
+    on_wake: &WakeFn,
+) {
+    match response {
+        AgentResponse::ThreadSubscribed { thread_id, .. } => {
+            send_and_wake(tx, UiEvent::ThreadSubscribed { thread_id }, on_wake);
+        }
+        AgentResponse::ThreadSnapshot(snapshot) => {
+            send_and_wake(tx, UiEvent::ThreadSnapshotLoaded(snapshot), on_wake);
+        }
+        AgentResponse::ProviderPicker(picker) => {
+            send_and_wake(tx, UiEvent::ProviderPickerLoaded(picker), on_wake);
+        }
+        AgentResponse::ProviderSwitched {
+            provider, model, ..
+        } => {
+            send_and_wake(tx, UiEvent::ProviderSwitched { provider, model }, on_wake);
+        }
+        AgentResponse::ConversationCleared { thread_id, .. } => {
+            send_and_wake(tx, UiEvent::ConversationCleared { thread_id }, on_wake);
+        }
+        AgentResponse::ThreadDeleted { thread_id, .. } => {
+            send_and_wake(tx, UiEvent::ThreadRemoved(thread_id), on_wake);
+        }
+        AgentResponse::Round { thread_id, scope } => {
+            let event = Box::new(scope.into_event());
+            send_and_wake(
+                tx,
+                UiEvent::RoundEventReceived { thread_id, event },
+                on_wake,
+            );
+        }
+        AgentResponse::StateDelta(delta) => {
+            send_and_wake(
+                tx,
+                UiEvent::StateDeltaUpdated {
+                    thread_id: delta.thread_id.clone(),
+                    delta: Box::new(delta),
+                },
+                on_wake,
+            );
+        }
+        AgentResponse::ComposerCompletions {
+            text,
+            cursor,
+            items,
+            ..
+        } => {
+            send_and_wake(
+                tx,
+                UiEvent::ComposerCompletions {
+                    text,
+                    cursor,
+                    items,
+                },
+                on_wake,
+            );
+        }
+        AgentResponse::CopyToClipboard { text } => {
+            let tx_clone = tx.clone();
+            let wake_clone = Arc::clone(on_wake);
+            tokio::spawn(async move {
+                match nuo_host::clipboard::PlatformClipboard::copy_text(&text).await {
+                    Ok(_) => send_and_wake(
+                        &tx_clone,
+                        UiEvent::ClipboardCopied("Copied to clipboard".to_string()),
+                        &wake_clone,
+                    ),
+                    Err(err) => send_and_wake(&tx_clone, UiEvent::BackendError(err), &wake_clone),
+                }
+            });
+        }
+        AgentResponse::Error(err) => {
+            send_and_wake(tx, UiEvent::BackendError(err), on_wake);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disconnected_backend_manager_rejects_control_rpcs() {
+        let mut manager = BackendManager::new();
+        assert!(manager.query_plugin_inventory().await.is_err());
+        manager.disconnect().await;
+        assert!(manager.query_plugin_inventory().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn local_monolithic_mode_creates_lists_and_deletes_threads_without_server() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _guard = crate::platform::paths::TestDesktopPathsGuard::install(tmp.path());
+
+        let (tx, mut rx) = bridge::UiSender::channel(64);
+        let noop_wake: WakeFn = Arc::new(|| {});
+
+        let mut manager = BackendManager::new();
+        let connected = manager
+            .connect(StartupMode::Local, Some(tx), noop_wake)
+            .await
+            .expect("local monolithic connect succeeds");
+        assert_eq!(connected.kind, ActiveBackendKind::Local);
+
+        manager
+            .create_thread(tmp.path().display().to_string(), None)
+            .await
+            .expect("create local thread succeeds");
+
+        let mut subscribed_id = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let UiEvent::ThreadSubscribed { thread_id } = ev {
+                subscribed_id = Some(thread_id);
+            }
+        }
+        let thread_id = subscribed_id.expect("received ThreadSubscribed for local thread");
+
+        assert!(
+            manager
+                .send_prompt("wrong-session".into(), "draft".into())
+                .await
+                .is_err()
+        );
+        let listed = manager.list_threads().await.expect("list local threads");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, thread_id);
+
+        manager
+            .rename_thread(thread_id.clone(), Some("Renamed desktop thread".into()))
+            .await
+            .expect("rename local thread");
+        let listed = manager.list_threads().await.expect("list after rename");
+        assert_eq!(listed[0].title, "Renamed desktop thread");
+
+        manager
+            .delete_thread(thread_id)
+            .await
+            .expect("delete local thread");
+        assert!(
+            manager
+                .list_threads()
+                .await
+                .expect("list after delete")
+                .is_empty()
+        );
+
+        manager.disconnect().await;
+    }
+}
