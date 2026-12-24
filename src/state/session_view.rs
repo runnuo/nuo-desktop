@@ -1,12 +1,13 @@
 //! Pure conversation transcript and streaming session projection (`[INV-DESK-03]`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use nuo_protocol::{
     CommandCatalog, CommandRecord, Message, PermissionRequest, ProviderPickerSnapshot,
     QueuedMessage, Role, RoundEvent, ShellStream, StdinRequest, ThreadSnapshot, TodoItem,
-    ToolOutput, ToolStream, UiNode, UiTerminalLine, UiView, UserQuestionRequest,
+    ToolOutput, ToolStream, UserQuestionRequest,
 };
+use nuo_ui_view::{ToolDisplaySpec, UiNode, UiTerminalLine, UiView};
 
 /// Lightweight Markdown block representation for streaming-safe rendering in
 /// `optics-ui`.
@@ -314,6 +315,77 @@ impl ToolCardStatus {
     }
 }
 
+/// Validate bounds before recursion, including the contents of inactive tabs.
+pub fn supported_view(view: &UiView) -> bool {
+    fn supported(node: &UiNode) -> bool {
+        match node {
+            UiNode::Unknown => false,
+            UiNode::Stack { children, .. } | UiNode::Section { children, .. } => {
+                children.iter().all(supported)
+            }
+            UiNode::Tabs { tabs, .. } => tabs.iter().all(|tab| supported(&tab.content)),
+            _ => true,
+        }
+    }
+    view.version == nuo_ui_view::UI_VIEW_SCHEMA_VERSION && view.is_valid() && supported(&view.root)
+}
+
+/// Normalize external views before any card header, disclosure or widget
+/// uses their metadata. Keep only fallback text and failure on degradation.
+fn project_view(view: &UiView) -> UiView {
+    if supported_view(view) {
+        return view.clone();
+    }
+    let fallback = nuo_ui_view::bounded_fallback(view, nuo_ui_view::UI_VIEW_DEGRADED_BYTES);
+    UiView::new(UiNode::text("fallback", fallback), fallback).with_failed(view.failed)
+}
+
+/// Look up declarative [`ToolDisplaySpec`] for a tool name (handling optional
+/// `namespace:tool` prefixes).
+pub fn resolve_tool_display<'a>(
+    map: &'a std::collections::BTreeMap<String, ToolDisplaySpec>,
+    name: &str,
+) -> Option<&'a ToolDisplaySpec> {
+    if let Some(spec) = map.get(name) {
+        return Some(spec);
+    }
+    name.split_once(':').and_then(|(_, base)| map.get(base))
+}
+
+/// Format a collapsed tool card title from declarative [`ToolDisplaySpec`]
+/// metadata, call arguments, and optional result `UiView::summary`.
+pub fn format_tool_header(
+    tool_display: &std::collections::BTreeMap<String, ToolDisplaySpec>,
+    workspace_root: Option<&std::path::Path>,
+    card: &ToolCard,
+) -> String {
+    let base = if let Some(spec) = resolve_tool_display(tool_display, &card.name) {
+        let parsed = serde_json::from_str::<serde_json::Value>(&card.arguments).ok();
+        let obj = parsed.as_ref().and_then(serde_json::Value::as_object);
+        spec.format_summary(
+            &card.name,
+            |key| {
+                obj.and_then(|m| m.get(key)).and_then(|v| match v {
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    serde_json::Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                })
+            },
+            workspace_root,
+        )
+    } else {
+        nuo_ui_view::prettify_tool_name(&card.name)
+    };
+
+    match card.ui_view.as_ref().and_then(|v| v.summary.as_deref()) {
+        Some(summary) if !summary.is_empty() && summary != base => {
+            format!("{base} · {summary}")
+        }
+        _ => base,
+    }
+}
+
 /// Collapsible card representing a tool call and its output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCard {
@@ -326,7 +398,6 @@ pub struct ToolCard {
     /// Optional declarative [`UiView`] emitted by the Tool Plugin ([ADR-0021]).
     /// When `None`, the UI renders its universal fallback template.
     pub ui_view: Option<UiView>,
-    pub expanded: bool,
 }
 
 /// One settled message in the conversation stream.
@@ -472,11 +543,39 @@ pub struct UiViewState {
     pub open_overrides: HashMap<String, bool>,
     /// Selected tab index per `Tabs` node key.
     pub active_tabs: HashMap<String, usize>,
-    /// Cached keys of known nodes (reserved for future focus/scroll state).
-    pub touched_keys: HashSet<String>,
+    /// Explicit local choices survive a tool preview, completion and replay.
+    card_overrides: HashMap<String, bool>,
 }
 
 impl UiViewState {
+    pub fn card_expanded(
+        &self,
+        card: &ToolCard,
+        display: &std::collections::BTreeMap<String, ToolDisplaySpec>,
+    ) -> bool {
+        if let Some(&expanded) = self.card_overrides.get(&card.id) {
+            return expanded;
+        }
+        match card.status {
+            ToolCardStatus::Failed | ToolCardStatus::Denied => return true,
+            ToolCardStatus::Cancelled => return false,
+            ToolCardStatus::Running | ToolCardStatus::Done => {}
+        }
+        // A progress view may arrive before the final result. Only the final
+        // view replaces the descriptor hint, including an explicit false.
+        if let Some(view) = &card.ui_view
+            && (card.status == ToolCardStatus::Done || view.default_expanded)
+        {
+            return view.default_expanded;
+        }
+        resolve_tool_display(display, &card.name)
+            .is_some_and(|spec| spec.has_inline_body && spec.default_expanded)
+    }
+
+    pub fn set_card_expanded(&mut self, call_id: String, expanded: bool) {
+        self.card_overrides.insert(call_id, expanded);
+    }
+
     pub fn is_open(&self, key: &str, default_open: bool) -> bool {
         self.open_overrides
             .get(key)
@@ -486,7 +585,6 @@ impl UiViewState {
 
     pub fn toggle_open(&mut self, key: String, default_open: bool) {
         let next = !self.is_open(&key, default_open);
-        self.touched_keys.insert(key.clone());
         self.open_overrides.insert(key, next);
     }
 
@@ -498,7 +596,6 @@ impl UiViewState {
     }
 
     pub fn select_tab(&mut self, key: String, index: usize) {
-        self.touched_keys.insert(key.clone());
         self.active_tabs.insert(key, index);
     }
 }
@@ -518,6 +615,8 @@ pub struct SessionView {
     pub todos: Vec<TodoItem>,
     pub commands: Vec<CommandRecord>,
     pub command_catalog: CommandCatalog,
+    pub tool_display: std::collections::BTreeMap<String, ToolDisplaySpec>,
+    pub workspace_root: Option<std::path::PathBuf>,
     pub queue: Vec<QueuedMessage>,
     pub queue_paused: bool,
     pub unattended: bool,
@@ -548,6 +647,9 @@ impl SessionView {
     /// preserving historical assistant tool calls paired with their `Role::Tool`
     /// results.
     pub fn apply_snapshot(&mut self, snap: &ThreadSnapshot) {
+        if self.thread_id.as_deref() != Some(&snap.thread_id) {
+            self.ui_view_state = UiViewState::default();
+        }
         self.thread_id = Some(snap.thread_id.clone());
         self.provider = snap.provider.clone();
         self.model = snap.model.clone();
@@ -562,11 +664,16 @@ impl SessionView {
         self.todos = snap.todos.clone();
         self.commands = snap.commands.clone();
         self.command_catalog = snap.command_catalog.clone().unwrap_or_default();
+        self.tool_display = snap.tool_display.clone();
+        self.workspace_root = snap
+            .harness_state
+            .as_ref()
+            .and_then(|h| h.workspace.as_deref())
+            .map(std::path::PathBuf::from);
         self.queue.clear();
         self.queue_paused = false;
         self.activity = snap.activity.clone();
         self.messages = project_messages(&snap.messages);
-        self.ui_view_state = UiViewState::default();
         self.streaming_text.clear();
         self.streaming_reasoning.clear();
         self.streaming_tools.clear();
@@ -712,7 +819,6 @@ impl SessionView {
                         duration_ms: None,
                         output: String::new(),
                         ui_view: None,
-                        expanded: false,
                     });
                 }
             }
@@ -740,7 +846,6 @@ impl SessionView {
                         duration_ms: None,
                         output: String::new(),
                         ui_view: None,
-                        expanded: false,
                     });
                 }
             }
@@ -751,7 +856,6 @@ impl SessionView {
                 let preview_view = preview.as_patch().to_ui_view();
                 if let Some(card) = self.streaming_tools.iter_mut().find(|c| c.id == *id) {
                     card.ui_view = preview_view;
-                    card.expanded = true;
                 } else {
                     self.streaming_tools.push(ToolCard {
                         id: id.clone(),
@@ -761,7 +865,6 @@ impl SessionView {
                         duration_ms: None,
                         output: String::new(),
                         ui_view: preview_view,
-                        expanded: true,
                     });
                 }
             }
@@ -776,13 +879,27 @@ impl SessionView {
                             card.output.push_str(chunk);
                             append_live_terminal_chunk(card, ShellStream::Err, chunk);
                         }
-                        ToolStream::Progress(progress) if !progress.message.is_empty() => {
-                            if !card.output.is_empty() && !card.output.ends_with('\n') {
-                                card.output.push('\n');
+                        ToolStream::Progress(progress) => {
+                            let rendered = progress.render();
+                            if !rendered.is_empty() {
+                                if !card.output.is_empty() && !card.output.ends_with('\n') {
+                                    card.output.push('\n');
+                                }
+                                card.output.push_str(&rendered);
+                                card.ui_view = Some(
+                                    UiView::new(
+                                        UiNode::progress(
+                                            "progress",
+                                            &progress.message,
+                                            progress.current,
+                                            progress.total,
+                                        ),
+                                        rendered.clone(),
+                                    )
+                                    .with_summary(rendered),
+                                );
                             }
-                            card.output.push_str(&progress.message);
                         }
-                        _ => {}
                     }
                 }
             }
@@ -798,16 +915,17 @@ impl SessionView {
                     other if other.is_error() => ToolCardStatus::Failed,
                     _ => ToolCardStatus::Done,
                 };
-                let ui_view = structured.to_ui_view();
-                let should_expand = ui_view.as_ref().is_some_and(|v| v.default_expanded);
+                let ui_view = match structured {
+                    ToolOutput::View { view, failed, .. } => {
+                        Some(project_view(view).with_failed(*failed))
+                    }
+                    _ => structured.to_ui_view(),
+                };
                 if let Some(card) = self.streaming_tools.iter_mut().find(|c| c.id == *id) {
                     card.status = status;
                     card.duration_ms = Some(*duration_ms);
                     card.output = output.clone();
                     card.ui_view = ui_view;
-                    if should_expand {
-                        card.expanded = true;
-                    }
                 } else {
                     self.streaming_tools.push(ToolCard {
                         id: id.clone(),
@@ -817,7 +935,6 @@ impl SessionView {
                         duration_ms: Some(*duration_ms),
                         output: output.clone(),
                         ui_view,
-                        expanded: should_expand,
                     });
                 }
             }
@@ -960,6 +1077,7 @@ fn append_live_terminal_chunk(card: &mut ToolCard, stream: ShellStream, chunk: &
                 command,
                 lines: Vec::new(),
                 exit: None,
+                termination: Default::default(),
                 truncated: false,
                 note: None,
             },
@@ -997,16 +1115,20 @@ fn project_messages(messages: &[Message]) -> Vec<ChatMessage> {
                 for prev in out.iter_mut().rev() {
                     if let Some(card) = prev.tool_cards.iter_mut().find(|c| c.id == call_id) {
                         card.output = output.clone();
-                        card.ui_view = msg.ui_view.clone();
-                        if card.ui_view.as_ref().is_some_and(|v| v.default_expanded) {
-                            card.expanded = true;
-                        }
-                        card.status = ToolCardStatus::Done;
+                        card.ui_view = msg.ui_view.as_ref().map(project_view);
+                        let is_failed = card.ui_view.as_ref().is_some_and(|v| v.failed);
+                        card.status = if is_failed {
+                            ToolCardStatus::Failed
+                        } else {
+                            ToolCardStatus::Done
+                        };
                         attached = true;
                         break;
                     }
                 }
-                if !attached && !output.is_empty() {
+                if !attached && (!output.is_empty() || msg.ui_view.is_some()) {
+                    let bounded = msg.ui_view.as_ref().map(project_view);
+                    let is_failed = bounded.as_ref().is_some_and(|v| v.failed);
                     out.push(ChatMessage {
                         role: ChatRole::System,
                         text: String::new(),
@@ -1016,11 +1138,14 @@ fn project_messages(messages: &[Message]) -> Vec<ChatMessage> {
                             id: call_id.to_string(),
                             name: "tool".to_string(),
                             arguments: String::new(),
-                            status: ToolCardStatus::Done,
+                            status: if is_failed {
+                                ToolCardStatus::Failed
+                            } else {
+                                ToolCardStatus::Done
+                            },
                             duration_ms: None,
                             output,
-                            ui_view: msg.ui_view.clone(),
-                            expanded: msg.ui_view.as_ref().is_some_and(|v| v.default_expanded),
+                            ui_view: bounded,
                         }],
                     });
                 }
@@ -1052,7 +1177,6 @@ fn project_messages(messages: &[Message]) -> Vec<ChatMessage> {
                 duration_ms: None,
                 output: String::new(),
                 ui_view: None,
-                expanded: false,
             })
             .collect();
 
@@ -1124,6 +1248,7 @@ pub fn message_matches(message: &ChatMessage, query: &str) -> bool {
 mod tests {
     use super::*;
     use nuo_protocol::{CommandEffect, CommandResult, ToolCall};
+    use std::collections::BTreeMap;
 
     #[test]
     fn markdown_parser_handles_headings_bullets_and_code_blocks() {
@@ -1306,7 +1431,217 @@ mod tests {
         let projected = project_messages(&[assistant, tool_res]);
         let card = &projected[0].tool_cards[0];
         assert_eq!(card.ui_view, Some(ui_view));
-        assert!(card.expanded);
+        assert!(UiViewState::default().card_expanded(card, &BTreeMap::new()));
+    }
+
+    fn live_and_replayed_cards(view: UiView) -> [ToolCard; 2] {
+        let call = ToolCall::new("call", "external", "{}");
+        let mut assistant = Message::new(Role::Assistant, "Done");
+        assistant.tool_calls = Some(vec![call.clone()]);
+        let result = Message::tool_result(&call, "observation").with_ui_view(Some(view.clone()));
+        let mut messages = project_messages(&[assistant, result]);
+        let mut session = SessionView::default();
+        session.apply_round_event(
+            "t",
+            &RoundEvent::ToolCall {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments,
+            },
+        );
+        session.apply_round_event(
+            "t",
+            &RoundEvent::ToolResult {
+                id: call.id,
+                name: call.name,
+                output: "observation".into(),
+                structured: ToolOutput::View {
+                    text: "observation".into(),
+                    failed: view.failed,
+                    view,
+                },
+                duration_ms: 1,
+            },
+        );
+        [
+            session.streaming_tools.remove(0),
+            messages[0].tool_cards.remove(0),
+        ]
+    }
+
+    #[test]
+    fn completed_view_replaces_descriptor_disclosure_in_live_and_replayed_cards() {
+        let display = BTreeMap::from([(
+            "external".to_string(),
+            ToolDisplaySpec {
+                default_expanded: true,
+                ..Default::default()
+            },
+        )]);
+        let view = UiView::new(UiNode::text("body", "result"), "plain")
+            .with_summary("ready")
+            .with_default_expanded(false);
+        for mut card in live_and_replayed_cards(view) {
+            let mut state = UiViewState::default();
+            assert!(!state.card_expanded(&card, &display));
+            assert!(format_tool_header(&display, None, &card).ends_with(" · ready"));
+            card.status = ToolCardStatus::Running;
+            assert!(state.card_expanded(&card, &display));
+            state.set_card_expanded(card.id.clone(), false);
+            assert!(!state.card_expanded(&card, &display));
+        }
+    }
+
+    #[test]
+    fn unsupported_views_cannot_drive_headers_or_disclosure_in_live_and_replayed_cards() {
+        let display = BTreeMap::from([(
+            "external".to_string(),
+            ToolDisplaySpec {
+                default_expanded: true,
+                verb: Some("Inspect".into()),
+                ..Default::default()
+            },
+        )]);
+        let mut future = UiView::new(UiNode::text("body", "unavailable"), "plain");
+        future.version = nuo_ui_view::UI_VIEW_SCHEMA_VERSION + 1;
+        let mixed = UiView::new(
+            UiNode::column(
+                "root",
+                vec![UiNode::text("body", "unavailable"), UiNode::Unknown],
+            ),
+            "plain",
+        );
+        for view in [future, mixed] {
+            for failed in [false, true] {
+                let view = view
+                    .clone()
+                    .with_summary("discard me")
+                    .with_default_expanded(true)
+                    .with_failed(failed);
+                for card in live_and_replayed_cards(view) {
+                    let mut state = UiViewState::default();
+                    assert_eq!(format_tool_header(&display, None, &card), "Inspect");
+                    assert_eq!(
+                        card.ui_view,
+                        Some(
+                            UiView::new(UiNode::text("fallback", "plain"), "plain")
+                                .with_failed(failed)
+                        )
+                    );
+                    assert_eq!(state.card_expanded(&card, &display), failed);
+                    state.set_card_expanded(card.id.clone(), !failed);
+                    assert_eq!(state.card_expanded(&card, &display), !failed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn view_only_tool_result_survives_truncated_history_and_local_disclosure_wins() {
+        let call = ToolCall::new("call", "third_party", "{}");
+        let view = UiView::new(UiNode::text("body", "rich"), "plain").with_default_expanded(true);
+        let result = Message::tool_result(&call, "").with_ui_view(Some(view.clone()));
+        let projected = project_messages(&[result]);
+        let card = &projected[0].tool_cards[0];
+        assert_eq!(card.ui_view.as_ref(), Some(&view));
+        let mut session = SessionView::default();
+        assert!(
+            session
+                .ui_view_state
+                .card_expanded(card, &session.tool_display)
+        );
+        session
+            .ui_view_state
+            .set_card_expanded(call.id.clone(), false);
+        session.apply_round_event(
+            "t",
+            &RoundEvent::ToolResult {
+                id: call.id,
+                name: call.name,
+                output: "plain".into(),
+                structured: ToolOutput::View {
+                    text: "plain".into(),
+                    failed: false,
+                    view,
+                },
+                duration_ms: 1,
+            },
+        );
+        assert!(
+            !session
+                .ui_view_state
+                .card_expanded(&session.streaming_tools[0], &session.tool_display)
+        );
+        assert!(
+            !session
+                .ui_view_state
+                .card_expanded(card, &session.tool_display)
+        );
+        session.clear();
+        assert!(
+            session
+                .ui_view_state
+                .card_expanded(card, &session.tool_display)
+        );
+    }
+
+    #[test]
+    fn tool_display_spec_formats_relative_headers_and_progress_streams_to_ui_view() {
+        let mut display = BTreeMap::new();
+        display.insert(
+            "read".to_string(),
+            ToolDisplaySpec {
+                category: Some("read".into()),
+                verb: Some("Read".into()),
+                summary_template: Some("Read {path}".into()),
+                primary_arg: Some("path".into()),
+                default_expanded: false,
+                show_arguments: false,
+                has_inline_body: true,
+            },
+        );
+        let card = ToolCard {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"/repo/src/main.rs"}"#.into(),
+            status: ToolCardStatus::Running,
+            duration_ms: None,
+            output: String::new(),
+            ui_view: None,
+        };
+        assert_eq!(
+            format_tool_header(&display, Some(std::path::Path::new("/repo")), &card),
+            "Read src/main.rs"
+        );
+
+        let mut view = SessionView::default();
+        view.apply_round_event(
+            "t1",
+            &RoundEvent::ToolCall {
+                id: "p1".into(),
+                name: "index".into(),
+                arguments: "{}".into(),
+            },
+        );
+        view.apply_round_event(
+            "t1",
+            &RoundEvent::ToolStream {
+                id: "p1".into(),
+                stream: ToolStream::Progress(nuo_protocol::ToolProgress::new(
+                    "Indexing",
+                    Some(2),
+                    Some(4),
+                )),
+            },
+        );
+        assert!(matches!(
+            view.streaming_tools[0].ui_view.as_ref().map(|v| &v.root),
+            Some(UiNode::Progress {
+                current: Some(2),
+                total: Some(4),
+                ..
+            })
+        ));
     }
 
     #[test]

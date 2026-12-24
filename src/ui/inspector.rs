@@ -37,7 +37,7 @@ pub fn build(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserActi
                     .show();
                 super::flex_spacer(f);
                 if f.icon_action("inspector_open_plugins", icons.plug)
-                    .tooltip("Plugins")
+                    .tooltip("Server plugins")
                     .subtle()
                     .size(26.0, 26.0)
                     .show()
@@ -417,7 +417,7 @@ fn render_plugins(
     p: &Palette,
 ) {
     f.row().items_center().gap(6.0).show(|f| {
-        f.text(&format!("{} installed", state.plugins.len()))
+        f.text(&format!("{} server plugins", state.server_plugins.len()))
             .size(text::SMALL)
             .color(p.muted)
             .show();
@@ -433,14 +433,14 @@ fn render_plugins(
             actions.push(UserAction::RefreshPlugins);
         }
     });
-    if state.plugins.is_empty() {
+    if state.server_plugins.is_empty() {
         f.text("No plugins reported.")
             .size(text::SMALL)
             .color(p.muted)
             .show();
         return;
     }
-    for (idx, plugin) in state.plugins.iter().enumerate() {
+    for (idx, plugin) in state.server_plugins.iter().enumerate() {
         f.push_id_int(idx as i64);
         f.column()
             .cross(Align::Stretch)

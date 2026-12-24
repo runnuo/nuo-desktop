@@ -20,6 +20,8 @@ static TEST_DESKTOP_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Install a process-wide `--sandbox-dir` override for `nuo-desktop`'s own
 /// XDG directories. Must be called once at startup before reading paths.
 pub fn install_sandbox(root: &Path) {
+    let absolute = std::path::absolute(root);
+    let root = absolute.as_deref().unwrap_or(root);
     let overrides = PathsOverride {
         config_dir: Some(root.join("config")),
         data_dir: Some(root.join("data")),

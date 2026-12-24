@@ -158,7 +158,7 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
         }
         UiEvent::Connected { kind, endpoint } => {
             state.connection = ConnectionState::Ready { kind, endpoint };
-            state.plugins_loading = true;
+            state.server_plugins_loading = true;
             state.status_message = Some(format!("Connected ({})", kind.label()));
 
             let mut cmds = vec![BackendCmd::RefreshPlugins, BackendCmd::RefreshThreads];
@@ -174,23 +174,23 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
         }
         UiEvent::Disconnected => {
             state.connection = ConnectionState::Disconnected;
-            state.plugins.clear();
+            state.server_plugins.clear();
             reset_backend(state);
-            state.plugins_loading = false;
+            state.server_plugins_loading = false;
             state.status_message = Some("Disconnected".to_string());
             state.toast("Disconnected", ToastLevel::Warning);
             Vec::new()
         }
         UiEvent::PluginInventoryLoaded(entries) => {
             let count = entries.len();
-            state.plugins = entries;
-            state.plugins_loading = false;
-            state.status_message = Some(format!("Loaded {count} installed plugin(s)"));
+            state.server_plugins = entries;
+            state.server_plugins_loading = false;
+            state.status_message = Some(format!("Loaded {count} server plugin(s)"));
             Vec::new()
         }
         UiEvent::PluginActionCompleted { summary, plugins } => {
-            state.plugins = plugins;
-            state.plugins_loading = false;
+            state.server_plugins = plugins;
+            state.server_plugins_loading = false;
             state.status_message = Some(summary.clone());
             state.toast(summary, ToastLevel::Success);
             Vec::new()
@@ -356,7 +356,7 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
             Vec::new()
         }
         UiEvent::BackendError(err) => {
-            state.plugins_loading = false;
+            state.server_plugins_loading = false;
             state.status_message = Some(err.clone());
             state.toast(err.clone(), ToastLevel::Error);
             if !matches!(state.connection, ConnectionState::Ready { .. }) {
@@ -383,9 +383,9 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
             state.connection = ConnectionState::Connecting {
                 label: "Starting local workbench".to_string(),
             };
-            state.plugins.clear();
+            state.server_plugins.clear();
             reset_backend(state);
-            state.plugins_loading = false;
+            state.server_plugins_loading = false;
             state.status_message = None;
             state.local_queue.clear();
             state.tabs = Default::default();
@@ -395,9 +395,9 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
             state.connection = ConnectionState::Connecting {
                 label: "Connecting to local nuo-server".to_string(),
             };
-            state.plugins.clear();
+            state.server_plugins.clear();
             reset_backend(state);
-            state.plugins_loading = false;
+            state.server_plugins_loading = false;
             state.status_message = None;
             state.local_queue.clear();
             state.tabs = Default::default();
@@ -412,9 +412,9 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
             state.connection = ConnectionState::Connecting {
                 label: format!("Connecting to {trimmed}"),
             };
-            state.plugins.clear();
+            state.server_plugins.clear();
             reset_backend(state);
-            state.plugins_loading = false;
+            state.server_plugins_loading = false;
             state.status_message = None;
             state.local_queue.clear();
             state.tabs = Default::default();
@@ -428,33 +428,33 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
         }
         UserAction::RefreshPlugins => {
             if matches!(state.connection, ConnectionState::Ready { .. }) {
-                state.plugins_loading = true;
+                state.server_plugins_loading = true;
                 vec![BackendCmd::RefreshPlugins]
             } else {
                 Vec::new()
             }
         }
         UserAction::ApprovePlugin { kind, id } => {
-            state.plugins_loading = true;
+            state.server_plugins_loading = true;
             vec![BackendCmd::ApprovePlugin { kind, id }]
         }
         UserAction::RevokePlugin { kind, id } => {
-            state.plugins_loading = true;
+            state.server_plugins_loading = true;
             vec![BackendCmd::RevokePlugin { kind, id }]
         }
         UserAction::ReloadPlugins(kind) => {
-            state.plugins_loading = true;
+            state.server_plugins_loading = true;
             vec![BackendCmd::ReloadPlugins(kind)]
         }
         UserAction::InstallPlugin { source } => {
             if source.trim().is_empty() {
                 return Vec::new();
             }
-            state.plugins_loading = true;
+            state.server_plugins_loading = true;
             vec![BackendCmd::InstallPlugin { source }]
         }
         UserAction::UninstallPlugin { kind, id } => {
-            state.plugins_loading = true;
+            state.server_plugins_loading = true;
             vec![BackendCmd::UninstallPlugin { kind, id }]
         }
         UserAction::SaveRemoteProfile { name, url, token } => {
@@ -770,20 +770,11 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
             }
             Vec::new()
         }
-        UserAction::ToggleToolCard { msg_idx, tool_id } => {
-            let cards = match msg_idx {
-                Some(idx) => state
-                    .session
-                    .messages
-                    .get_mut(idx)
-                    .map(|m| m.tool_cards.as_mut_slice()),
-                None => Some(state.session.streaming_tools.as_mut_slice()),
-            };
-            if let Some(cards) = cards
-                && let Some(card) = cards.iter_mut().find(|c| c.id == tool_id)
-            {
-                card.expanded = !card.expanded;
-            }
+        UserAction::SetToolCardExpanded { tool_id, expanded } => {
+            state
+                .session
+                .ui_view_state
+                .set_card_expanded(tool_id, expanded);
             Vec::new()
         }
         UserAction::ToggleUiNode { key, default_open } => {
@@ -858,7 +849,7 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
             Vec::new()
         }
         UserAction::Disconnect => {
-            state.plugins_loading = false;
+            state.server_plugins_loading = false;
             vec![BackendCmd::Disconnect]
         }
         UserAction::ToggleSidebar => {
@@ -1207,7 +1198,7 @@ mod tests {
             cmds,
             vec![BackendCmd::RefreshPlugins, BackendCmd::RefreshThreads]
         );
-        assert!(state.plugins_loading);
+        assert!(state.server_plugins_loading);
         assert_eq!(state.active_kind(), Some(ActiveBackendKind::Local));
     }
 
@@ -1475,6 +1466,7 @@ mod tests {
             commands: Vec::new(),
             round_interrupts: Vec::new(),
             command_catalog: None,
+            tool_display: Default::default(),
             watermark_seq: 0,
         };
         let cmds = apply_event(&mut state, UiEvent::ThreadSnapshotLoaded(Box::new(snap)));

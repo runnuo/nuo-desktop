@@ -23,6 +23,7 @@ nuo-tool-execution = { path = "../nuo-agent/crates/nuo-tool-execution" }
 nuo-agent = { path = "../nuo-agent/crates/nuo-agent" }
 nuo-host = { path = "../nuo-lib/crates/nuo-host", features = ["clipboard", "websocket"] }
 nuo-protocol = { path = "../nuo-lib/crates/nuo-protocol", features = ["wire"] }
+nuo-ui-view = { path = "../nuo-lib/crates/nuo-ui-view" }
 nuo-model-wire = { path = "../nuo-lib/crates/nuo-model-wire" }
 
 # Optics native GPU 2D/UI stack (Linux/Wayland primary target for M0/M1)
@@ -68,3 +69,10 @@ debug = false
 strip = "symbols"
 lto = "thin"
 codegen-units = 1
+
+# Embedded Agent uses the same protocol types as this native client's Wire
+# adapter. Unify its tagged dependencies with Desktop's sibling checkout.
+[patch."https://github.com/runnuo/nuo-lib.git"]
+nuo-host = { path = "../nuo-lib/crates/nuo-host" }
+nuo-protocol = { path = "../nuo-lib/crates/nuo-protocol" }
+nuo-tool-sdk = { path = "../nuo-lib/crates/nuo-tool-sdk" }

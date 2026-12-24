@@ -140,6 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let sandbox_display = cli.sandbox_dir.as_ref().map(|p| p.display().to_string());
     let mut app_state = AppState::with_config(&cli.mode, sandbox_display, saved_config.clone());
+    app_state.desktop_plugins = platform::plugins::DesktopPlugins::load();
     bridge.send(BackendCmd::Connect(cli.mode));
 
     let shortcut_queue: Arc<Mutex<Vec<GlobalShortcut>>> = Arc::new(Mutex::new(Vec::new()));

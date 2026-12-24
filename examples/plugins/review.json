@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "host": "desktop",
+  "id": "review",
+  "renderers": {
+    "tabs": "stacked",
+    "diff": "split"
+  },
+  "behavior": {
+    "list_intent": "inline"
+  }
+}

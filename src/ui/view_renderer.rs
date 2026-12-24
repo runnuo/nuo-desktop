@@ -5,14 +5,17 @@
 //! zero WebViews, stateful sections/trees/tabs, semantic colors, and full
 //! `optics_ui::Ui::headless()` testability.
 
-use nuo_protocol::{
-    PatchOp, ShellStream, StackDirection, UiKeyValue, UiListItem, UiNode, UiTone, UiTreeNode,
-    UiView,
+mod diff;
+
+use nuo_ui_view::{
+    ShellStream, ShellTermination, StackDirection, UiIntent, UiKeyValue, UiListItem, UiNode,
+    UiTone, UiTreeNode, UiView,
 };
 use optics_ui::{Align, Color, FontFamily, Frame, Style};
 
+use crate::platform::plugins::{DesktopPlugins, ListIntent, Tabs};
 use crate::state::UserAction;
-use crate::state::session_view::UiViewState;
+use crate::state::session_view::{UiViewState, supported_view};
 use crate::ui::layout::{metric, text};
 use crate::ui::markdown::render_markdown;
 use crate::ui::theme::{self, Palette};
@@ -42,26 +45,35 @@ fn state_key(scope: &str, node_id: &str) -> String {
     format!("{scope}::{node_id}")
 }
 
-/// Render a declarative [`UiView`] into `f`, reading ephemeral open/tab state
-/// from `view_state` under `scope` (typically the owning tool card's call id).
+/// Per-session widget state and per-process presentation choices have
+/// separate lifetimes. A reconnect can discard only the former.
+#[derive(Clone, Copy)]
+pub struct ViewContext<'a> {
+    pub state: &'a UiViewState,
+    pub plugins: &'a DesktopPlugins,
+}
+
 pub fn render(
     f: &mut Frame<'_>,
     scope: &str,
     view: &UiView,
-    view_state: &UiViewState,
+    ctx: ViewContext<'_>,
     width: f32,
     actions: &mut Vec<UserAction>,
 ) {
     f.push_id("ui_view");
-    render_node(
-        f,
-        scope,
-        &view.root,
-        &view.fallback,
-        view_state,
-        width,
-        actions,
-    );
+    if !supported_view(view) {
+        let fallback = nuo_ui_view::bounded_fallback(view, nuo_ui_view::UI_VIEW_DEGRADED_BYTES);
+        let color = theme::palette(f).text;
+        f.text(fallback)
+            .size(text::SMALL)
+            .color(color)
+            .wrap(true)
+            .show();
+        f.pop_id();
+        return;
+    }
+    render_node(f, scope, &view.root, ctx, width, actions);
     f.pop_id();
 }
 
@@ -69,8 +81,7 @@ fn render_node(
     f: &mut Frame<'_>,
     scope: &str,
     node: &UiNode,
-    fallback: &str,
-    view_state: &UiViewState,
+    ctx: ViewContext<'_>,
     width: f32,
     actions: &mut Vec<UserAction>,
 ) {
@@ -89,7 +100,7 @@ fn render_node(
                     f.row().gap(8.0).items_center().show(|f| {
                         for (idx, child) in children.iter().enumerate() {
                             f.push_id_int(idx as i64);
-                            render_node(f, scope, child, fallback, view_state, width, actions);
+                            render_node(f, scope, child, ctx, width, actions);
                             f.pop_id();
                         }
                     });
@@ -98,7 +109,7 @@ fn render_node(
                     f.column().cross(Align::Stretch).gap(6.0).show(|f| {
                         for (idx, child) in children.iter().enumerate() {
                             f.push_id_int(idx as i64);
-                            render_node(f, scope, child, fallback, view_state, width, actions);
+                            render_node(f, scope, child, ctx, width, actions);
                             f.pop_id();
                         }
                     });
@@ -117,7 +128,7 @@ fn render_node(
             f.push_id(id);
             let key = state_key(scope, id);
             let is_open = if *collapsible {
-                view_state.is_open(&key, *default_open)
+                ctx.state.is_open(&key, *default_open)
             } else {
                 true
             };
@@ -175,7 +186,7 @@ fn render_node(
                     if is_open {
                         for (idx, child) in children.iter().enumerate() {
                             f.push_id_int(idx as i64);
-                            render_node(f, scope, child, fallback, view_state, width, actions);
+                            render_node(f, scope, child, ctx, width, actions);
                             f.pop_id();
                         }
                     }
@@ -185,8 +196,22 @@ fn render_node(
         UiNode::Tabs { id, tabs } => {
             f.push_id(id);
             let key = state_key(scope, id);
-            let active = view_state.active_tab(&key, tabs.len());
             f.column().cross(Align::Stretch).gap(6.0).show(|f| {
+                if ctx.plugins.tabs() == Tabs::Stacked {
+                    for (idx, tab) in tabs.iter().enumerate() {
+                        f.push_id_int(idx as i64);
+                        f.text(&tab.title)
+                            .size(text::UI)
+                            .weight(530.0)
+                            .color(p.text)
+                            .wrap(true)
+                            .show();
+                        render_node(f, scope, &tab.content, ctx, width, actions);
+                        f.pop_id();
+                    }
+                    return;
+                }
+                let active = ctx.state.active_tab(&key, tabs.len());
                 f.row().gap(2.0).items_center().show(|f| {
                     for (idx, tab) in tabs.iter().enumerate() {
                         f.push_id(&tab.id);
@@ -212,7 +237,7 @@ fn render_node(
                 if let Some(tab) = tabs.get(active) {
                     f.row().height(1.0).bg(p.border_muted).show(|_| {});
                     f.push_id(&tab.id);
-                    render_node(f, scope, &tab.content, fallback, view_state, width, actions);
+                    render_node(f, scope, &tab.content, ctx, width, actions);
                     f.pop_id();
                 }
             });
@@ -307,7 +332,7 @@ fn render_node(
         }
         UiNode::Diff { id, .. } => {
             f.push_id(id);
-            render_diff(f, &p, node);
+            diff::render(f, &p, node, ctx.plugins.diff(), width);
             f.pop_id();
         }
         UiNode::Terminal {
@@ -315,6 +340,7 @@ fn render_node(
             command,
             lines,
             exit,
+            termination,
             truncated,
             note,
         } => {
@@ -366,6 +392,13 @@ fn render_node(
                             .show();
                         f.pop_id();
                     }
+                    if let Some(label) = termination_label(*termination) {
+                        f.text(label)
+                            .size(text::SMALL)
+                            .color(p.warning)
+                            .wrap(true)
+                            .show();
+                    }
                     if let Some(n) = note
                         && !n.is_empty()
                     {
@@ -408,7 +441,7 @@ fn render_node(
                     p: &p,
                     scope,
                     tree_id: id,
-                    view_state,
+                    view_state: ctx.state,
                     actions,
                 };
                 render_tree_nodes(f, &mut ctx, nodes, 0);
@@ -428,27 +461,39 @@ fn render_node(
             truncated,
         } => {
             f.push_id(id);
-            render_list(f, &p, items, caption.as_deref(), *truncated);
+            render_list(
+                f,
+                &p,
+                items,
+                caption.as_deref(),
+                *truncated,
+                ctx.plugins.list_intent(),
+                actions,
+            );
             f.pop_id();
         }
-        UiNode::Unknown => {
-            f.push_id("unknown_fallback");
-            f.column().cross(Align::Stretch).gap(4.0).show(|f| {
-                f.text("Unsupported view node")
-                    .size(text::SMALL)
-                    .color(p.warning)
-                    .show();
-                if !fallback.is_empty() {
-                    f.text(fallback)
-                        .family(FontFamily::Mono)
-                        .size(text::SMALL)
-                        .color(p.muted)
-                        .wrap(true)
-                        .show();
-                }
-            });
+        UiNode::Image {
+            id,
+            mime,
+            alt,
+            bytes_len,
+            ..
+        } => {
+            f.push_id(id);
+            render_image(f, &p, mime, alt.as_deref(), *bytes_len);
             f.pop_id();
         }
+        UiNode::Progress {
+            id,
+            message,
+            current,
+            total,
+        } => {
+            f.push_id(id);
+            render_progress(f, &p, message, *current, *total);
+            f.pop_id();
+        }
+        UiNode::Unknown => {} // handled before node dispatch
     }
 }
 
@@ -476,118 +521,6 @@ fn render_key_values(f: &mut Frame<'_>, p: &Palette, items: &[UiKeyValue]) {
             f.pop_id();
         }
     });
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DiffKind {
-    Context,
-    Remove,
-    Add,
-}
-
-fn render_diff(f: &mut Frame<'_>, p: &Palette, node: &UiNode) {
-    let UiNode::Diff {
-        path,
-        op,
-        old,
-        new,
-        start_line,
-        warnings,
-        ..
-    } = node
-    else {
-        return;
-    };
-    let start_line = *start_line;
-    let (op_label, op_color) = match op {
-        PatchOp::Create => ("A", p.success),
-        PatchOp::Edit => ("M", p.accent),
-        PatchOp::Delete => ("D", p.danger),
-    };
-    let diff_lines = compute_line_diff(old, new);
-    let added = diff_lines
-        .iter()
-        .filter(|(kind, _)| *kind == DiffKind::Add)
-        .count();
-    let removed = diff_lines
-        .iter()
-        .filter(|(kind, _)| *kind == DiffKind::Remove)
-        .count();
-    f.column()
-        .cross(Align::Stretch)
-        .bg(p.code_bg)
-        .border(p.border_muted)
-        .border_width(1.0)
-        .corner_radii(metric::RADIUS_LG)
-        .show(|f| {
-            f.row()
-                .items_center()
-                .gap(8.0)
-                .padding_xy(10.0, 6.0)
-                .show(|f| {
-                    f.text(op_label)
-                        .size(text::MICRO)
-                        .weight(530.0)
-                        .family(FontFamily::Mono)
-                        .color(op_color)
-                        .show();
-                    let loc = if start_line > 0 {
-                        format!("{path}:{start_line}")
-                    } else {
-                        path.to_string()
-                    };
-                    f.text(&loc)
-                        .size(text::SMALL)
-                        .family(FontFamily::Mono)
-                        .color(p.muted)
-                        .ellipsis()
-                        .flex(1.0)
-                        .show();
-                    f.text(&format!("+{added}"))
-                        .size(text::MICRO)
-                        .family(FontFamily::Mono)
-                        .color(p.success)
-                        .show();
-                    f.text(&format!("-{removed}"))
-                        .size(text::MICRO)
-                        .family(FontFamily::Mono)
-                        .color(p.danger)
-                        .show();
-                });
-            f.row().height(1.0).bg(p.border_muted).show(|_| {});
-            for (idx, (kind, line)) in diff_lines.iter().enumerate() {
-                f.push_id_int(idx as i64);
-                let (prefix, fg, bg) = match kind {
-                    DiffKind::Context => ("  ", p.muted, Color::TRANSPARENT),
-                    DiffKind::Remove => ("- ", p.danger, p.danger.with_alpha(24)),
-                    DiffKind::Add => ("+ ", p.success, p.success.with_alpha(24)),
-                };
-                f.row()
-                    .cross(Align::Stretch)
-                    .bg(bg)
-                    .padding_xy(10.0, 1.0)
-                    .show(|f| {
-                        f.text(&format!("{prefix}{line}"))
-                            .size(text::CODE)
-                            .family(FontFamily::Mono)
-                            .color(fg)
-                            .wrap(true)
-                            .show();
-                    });
-                f.pop_id();
-            }
-            for (idx, w) in warnings.iter().enumerate() {
-                f.push_id_int(idx as i64);
-                f.row().padding_xy(10.0, 4.0).show(|f| {
-                    f.text(&format!("warning: {w}"))
-                        .size(text::SMALL)
-                        .color(p.warning)
-                        .wrap(true)
-                        .show();
-                });
-                f.pop_id();
-            }
-        });
 }
 
 fn render_table(
@@ -721,12 +654,39 @@ fn render_tree_nodes(f: &mut Frame<'_>, ctx: &mut TreeCtx<'_>, nodes: &[UiTreeNo
     }
 }
 
+fn termination_label(termination: ShellTermination) -> Option<&'static str> {
+    match termination {
+        ShellTermination::Exited => None,
+        ShellTermination::IdleBlocked => Some("terminated — idle timeout"),
+        ShellTermination::InteractiveBlocked => Some("not started — command asks for input"),
+        ShellTermination::InputUnanswered => Some("terminated — input prompt unanswered"),
+        ShellTermination::Detached => Some("moved to background — still running"),
+        ShellTermination::Timeout => Some("terminated — timed out"),
+        ShellTermination::Cancelled => Some("terminated — cancelled"),
+        ShellTermination::StreamGuard => Some("terminated — output limit reached"),
+    }
+}
+
+fn intent_payload(intent: &UiIntent) -> (&'static str, std::borrow::Cow<'_, str>) {
+    match intent {
+        UiIntent::OpenUrl { url } => ("Copy URL", url.as_str().into()),
+        UiIntent::OpenFile { path, line: None } => ("Copy path", path.as_str().into()),
+        UiIntent::OpenFile {
+            path,
+            line: Some(line),
+        } => ("Copy path", format!("{path}:{line}").into()),
+        UiIntent::Copy { text } => ("Copy", text.as_str().into()),
+    }
+}
+
 fn render_list(
     f: &mut Frame<'_>,
     p: &Palette,
     items: &[UiListItem],
     caption: Option<&str>,
     truncated: bool,
+    list_intent: ListIntent,
+    actions: &mut Vec<UserAction>,
 ) {
     f.column().cross(Align::Stretch).gap(4.0).show(|f| {
         if let Some(cap) = caption {
@@ -763,7 +723,34 @@ fn render_list(
                         .wrap(true)
                         .flex(1.0)
                         .show();
+                    if list_intent == ListIntent::Copy
+                        && let Some(intent) = &item.intent
+                    {
+                        let (btn_label, payload) = intent_payload(intent);
+                        if f.action(btn_label)
+                            .id("list_item_intent")
+                            .subtle()
+                            .height(20.0)
+                            .show()
+                            .clicked
+                        {
+                            actions.push(UserAction::CopyText(payload.into_owned()));
+                        }
+                    }
                 });
+                if list_intent == ListIntent::Inline
+                    && let Some(intent) = &item.intent
+                {
+                    let (_, target) = intent_payload(intent);
+                    let target = target.as_ref();
+                    if item.label != target && item.detail.as_deref() != Some(target) {
+                        f.text(target)
+                            .size(text::SMALL)
+                            .color(p.muted)
+                            .wrap(true)
+                            .show();
+                    }
+                }
                 if let Some(detail) = &item.detail {
                     f.text(detail)
                         .size(text::SMALL)
@@ -783,6 +770,81 @@ fn render_list(
     });
 }
 
+fn render_image(
+    f: &mut Frame<'_>,
+    p: &Palette,
+    mime: &str,
+    alt: Option<&str>,
+    bytes_len: Option<usize>,
+) {
+    f.row()
+        .items_center()
+        .gap(8.0)
+        .padding_xy(10.0, 6.0)
+        .bg(p.code_bg)
+        .border(p.border_muted)
+        .border_width(1.0)
+        .corner_radii(metric::RADIUS_LG)
+        .show(|f| {
+            f.badge(mime, 1, false);
+            if let Some(bytes) = bytes_len {
+                f.text(&format!("{bytes} B"))
+                    .size(text::MICRO)
+                    .family(FontFamily::Mono)
+                    .color(p.faint)
+                    .show();
+            }
+            if let Some(alt) = alt
+                && !alt.is_empty()
+            {
+                f.text(alt)
+                    .size(text::SMALL)
+                    .color(p.muted)
+                    .wrap(true)
+                    .flex(1.0)
+                    .show();
+            }
+        });
+}
+
+fn render_progress(
+    f: &mut Frame<'_>,
+    p: &Palette,
+    message: &str,
+    current: Option<u64>,
+    total: Option<u64>,
+) {
+    f.row()
+        .items_center()
+        .gap(8.0)
+        .padding_xy(10.0, 6.0)
+        .bg(p.layer1)
+        .border(p.border_muted)
+        .border_width(1.0)
+        .corner_radii(metric::RADIUS_LG)
+        .show(|f| {
+            if let (Some(cur), Some(tot)) = (current, total)
+                && tot > 0
+            {
+                let pct = (cur.saturating_mul(100) / tot).min(100);
+                f.badge(&format!("{pct}%"), 1, false);
+                f.text(&format!("{cur}/{tot}"))
+                    .size(text::MICRO)
+                    .family(FontFamily::Mono)
+                    .color(p.faint)
+                    .show();
+            }
+            if !message.is_empty() {
+                f.text(message)
+                    .size(text::SMALL)
+                    .color(p.text)
+                    .wrap(true)
+                    .flex(1.0)
+                    .show();
+            }
+        });
+}
+
 fn format_numbered_lines(content: &str, start_line: Option<usize>) -> String {
     let Some(base) = start_line else {
         return content.to_string();
@@ -791,97 +853,19 @@ fn format_numbered_lines(content: &str, start_line: Option<usize>) -> String {
     content
         .lines()
         .enumerate()
-        .map(|(i, line)| format!("{:>4} │ {line}", start + i))
+        .map(|(i, line)| format!("{:>4} │ {line}", start.saturating_add(i)))
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// Exact LCS line diff (bounded for huge files so UI frames stay O(1) ms).
-fn compute_line_diff<'a>(old: &'a str, new: &'a str) -> Vec<(DiffKind, &'a str)> {
-    if old.is_empty() && !new.is_empty() {
-        return new.lines().map(|l| (DiffKind::Add, l)).collect();
-    }
-    if new.is_empty() && !old.is_empty() {
-        return old.lines().map(|l| (DiffKind::Remove, l)).collect();
-    }
-    let a: Vec<&str> = old.lines().collect();
-    let b: Vec<&str> = new.lines().collect();
-    let m = a.len();
-    let n = b.len();
-
-    if m.saturating_mul(n) > 160_000 {
-        let mut prefix = 0;
-        while prefix < m && prefix < n && a[prefix] == b[prefix] {
-            prefix += 1;
-        }
-        let mut suffix = 0;
-        while suffix < (m - prefix)
-            && suffix < (n - prefix)
-            && a[m - 1 - suffix] == b[n - 1 - suffix]
-        {
-            suffix += 1;
-        }
-        let mut out = Vec::new();
-        for line in &a[prefix.saturating_sub(2)..prefix] {
-            out.push((DiffKind::Context, *line));
-        }
-        for line in &a[prefix..m - suffix] {
-            out.push((DiffKind::Remove, *line));
-        }
-        for line in &b[prefix..n - suffix] {
-            out.push((DiffKind::Add, *line));
-        }
-        for line in &a[m - suffix..(m - suffix + 2).min(m)] {
-            out.push((DiffKind::Context, *line));
-        }
-        return out;
-    }
-
-    let mut dp = vec![vec![0u32; n + 1]; m + 1];
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
-    }
-
-    let mut out = Vec::with_capacity(m + n);
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < m && j < n {
-        if a[i] == b[j] {
-            out.push((DiffKind::Context, a[i]));
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            out.push((DiffKind::Remove, a[i]));
-            i += 1;
-        } else {
-            out.push((DiffKind::Add, b[j]));
-            j += 1;
-        }
-    }
-    while i < m {
-        out.push((DiffKind::Remove, a[i]));
-        i += 1;
-    }
-    while j < n {
-        out.push((DiffKind::Add, b[j]));
-        j += 1;
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nuo_protocol::{UiTab, UiTerminalLine};
+    use nuo_ui_view::{PatchOp, UI_VIEW_SCHEMA_VERSION, UiTab, UiTerminalLine};
     use optics_ui::{Input, Ui};
 
     #[test]
-    fn headless_renders_all_ui_view_primitives_and_unknown_fallback() {
+    fn headless_renders_all_ui_view_primitives() {
         let mut ui = Ui::headless().expect("headless optics ui");
         let input = Input::default();
         let mut view_state = UiViewState::default();
@@ -932,6 +916,7 @@ mod tests {
                             },
                         ],
                         exit: Some(0),
+                        termination: Default::default(),
                         truncated: false,
                         note: None,
                     },
@@ -973,7 +958,6 @@ mod tests {
                             },
                         ],
                     },
-                    UiNode::Unknown,
                 ],
             ),
             "fallback text",
@@ -981,27 +965,167 @@ mod tests {
 
         let mut actions = Vec::new();
         ui.frame(&input, |f| {
-            render(f, "call-1", &view, &view_state, 640.0, &mut actions);
+            render(
+                f,
+                "call-1",
+                &view,
+                ViewContext {
+                    state: &view_state,
+                    plugins: &DesktopPlugins::default(),
+                },
+                640.0,
+                &mut actions,
+            );
         });
         assert!(actions.is_empty());
     }
 
     #[test]
-    fn lcs_diff_separates_multiple_hunks_cleanly() {
-        let old = "a\nb\nc\nd\ne\n";
-        let new = "a\nB\nc\nd\nE\n";
-        let diff = compute_line_diff(old, new);
-        assert_eq!(
-            diff,
-            vec![
-                (DiffKind::Context, "a"),
-                (DiffKind::Remove, "b"),
-                (DiffKind::Add, "B"),
-                (DiffKind::Context, "c"),
-                (DiffKind::Context, "d"),
-                (DiffKind::Remove, "e"),
-                (DiffKind::Add, "E"),
-            ]
+    fn conformance_fixtures_render_headlessly() {
+        let mut ui = Ui::headless().expect("headless optics ui");
+        let input = Input::default();
+        let view_state = UiViewState::default();
+        for raw in nuo_ui_view::CONFORMANCE_FIXTURES {
+            let view: UiView = serde_json::from_str(raw).expect("fixture parses");
+            assert!(view.is_valid(), "conformance fixture must satisfy limits");
+            let mut actions = Vec::new();
+            ui.frame(&input, |f| {
+                render(
+                    f,
+                    "fixture",
+                    &view,
+                    ViewContext {
+                        state: &view_state,
+                        plugins: &DesktopPlugins::default(),
+                    },
+                    640.0,
+                    &mut actions,
+                );
+            });
+            assert!(actions.is_empty());
+        }
+    }
+
+    fn render_snapshot(
+        view: &UiView,
+        plugins: &DesktopPlugins,
+        width: f32,
+    ) -> Vec<optics_ui::A11yNode> {
+        let mut ui = Ui::headless().unwrap();
+        let mut actions = Vec::new();
+        let state = UiViewState::default();
+        ui.frame(&Input::new((width, 900.0), 1.0 / 60.0), |f| {
+            render(
+                f,
+                "call",
+                view,
+                ViewContext {
+                    state: &state,
+                    plugins,
+                },
+                width,
+                &mut actions,
+            );
+        });
+        assert!(actions.is_empty());
+        assert!(ui.stats().overflow.is_empty());
+        assert_eq!(ui.stats().duplicate_count, 0);
+        ui.snapshot().unwrap().accessibility_nodes()
+    }
+
+    #[test]
+    fn an_unknown_child_or_schema_falls_back_once_without_actions() {
+        let mut future = UiView::new(
+            UiNode::text("known", "cannot assume same semantics"),
+            "plain",
         );
+        future.version = UI_VIEW_SCHEMA_VERSION + 1;
+        let mixed = UiView::new(
+            UiNode::column(
+                "root",
+                vec![
+                    UiNode::text("known", "do not render"),
+                    UiNode::Unknown,
+                    UiNode::Unknown,
+                ],
+            ),
+            "plain",
+        );
+        for view in [future, mixed] {
+            let names: Vec<_> = render_snapshot(&view, &DesktopPlugins::default(), 700.0)
+                .into_iter()
+                .filter_map(|node| node.name)
+                .collect();
+            assert_eq!(names, ["plain"]);
+        }
+    }
+
+    #[test]
+    fn desktop_plugin_changes_nested_widgets_without_altering_view_data() {
+        let root = tempfile::tempdir().unwrap();
+        let _guard = crate::platform::paths::TestDesktopPathsGuard::install(root.path());
+        let dir = crate::platform::paths::get().config_dir.join("plugins");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("review.json"),
+            include_str!("../../examples/plugins/review.json"),
+        )
+        .unwrap();
+        let review = DesktopPlugins::load();
+        let fallback = DesktopPlugins::default();
+        let view = UiView::new(
+            UiNode::column(
+                "root",
+                vec![
+                    UiNode::Tabs {
+                        id: "tabs".into(),
+                        tabs: vec![
+                            UiTab {
+                                id: "one".into(),
+                                title: "One".into(),
+                                content: UiNode::text("foo", "First"),
+                            },
+                            UiTab {
+                                id: "two".into(),
+                                title: "Two".into(),
+                                content: UiNode::text("bar", "Second"),
+                            },
+                        ],
+                    },
+                    UiNode::list(
+                        "list",
+                        vec![UiListItem::new("File").with_intent(UiIntent::OpenFile {
+                            path: "src/lib.rs".into(),
+                            line: Some(9),
+                        })],
+                    ),
+                    UiNode::Diff {
+                        id: "diff".into(),
+                        path: "a.rs".into(),
+                        op: PatchOp::Edit,
+                        old: "before".into(),
+                        new: "after".into(),
+                        start_line: 1,
+                        warnings: vec![],
+                    },
+                ],
+            ),
+            "plain",
+        );
+        for (plugins, width, stacked, split) in [
+            (&fallback, 700., false, false),
+            (&review, 700., true, true),
+            (&review, 340., true, false),
+        ] {
+            let nodes = render_snapshot(&view, plugins, width);
+            let find = |name: &str| nodes.iter().find(|n| n.name.as_deref() == Some(name));
+            assert!(find("First").is_some());
+            assert_eq!(find("Second").is_some(), stacked);
+            assert_eq!(find("Copy path").is_none(), stacked);
+            assert_eq!(find("src/lib.rs:9").is_some(), stacked);
+            let left = find("- before").unwrap().bounds;
+            let right = find("+ after").unwrap().bounds;
+            assert_eq!(left.y == right.y && left.x < right.x, split);
+        }
     }
 }

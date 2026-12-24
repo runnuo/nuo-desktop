@@ -12,6 +12,28 @@ Choose a workspace and start a session, or resume a recent one. Starter prompts 
 
 Use Ctrl+B and Ctrl+Alt+B to switch panels on a narrow screen. Widen the window to restore both panels. See [ADR-0005](docs/adr/0005-session-navigation.md) for design decisions and verification.
 
+## Desktop plugins
+
+Desktop plugins select native widgets and local interaction behavior for any tool producing a compatible view. Settings → Plugins shows active Desktop IDs and errors separately from the server inventory. The Server plugins dialog manages tools, roles and providers on the connected backend.
+
+Install the [review example](examples/plugins/review.json) on Linux from this checkout and restart Desktop.
+
+```sh
+install -Dm600 examples/plugins/review.json "${XDG_CONFIG_HOME:-$HOME/.config}/nuo-desktop/plugins/review.json"
+```
+
+Each JSON object requires `"schema_version": 1`, `"host": "desktop"`, and an `id` matching the filename stem and `[a-z][a-z0-9-]{0,63}`. Set `"enabled": false` or remove the file to disable it on next startup. With `--sandbox-dir DIR`, use `DIR/config/plugins/<id>.json`. No project search occurs.
+
+An enabled plugin must supply at least one of these choices. Every choice applies to both live tool results and saved conversations.
+
+| Field | Built-in default | Alternative |
+| --- | --- | --- |
+| `renderers.tabs` | `selectable` shows one tab at a time | `stacked` shows all panes in order |
+| `renderers.diff` | `unified` uses a single column | `split` aligns before and after side by side, reverting to one column below 500 points of available width |
+| `behavior.list_intent` | `copy` adds a button to copy the target | `inline` shows the target as text |
+
+Desktop reads only regular `.json` files up to 64 KiB in filename order. Symlinked plugin directories and files are rejected. Unix files must belong to the current user and deny group and other writes. Unknown fields, incorrect hosts, unsupported versions and conflicts reject the entire file. The first enabled, valid plugin claiming a field wins. Each installation is local. A plugin cannot grant server access, launch a process, open a path or fetch a URL. See [ADR-0006](docs/adr/0006-desktop-plugins.md).
+
 ## Architecture
 
 - **UI only speaks Wire or the in-process runtime (`[INV-DESK-01]`)**: The UI state and actions are pure; background work runs either in the monolithic in-process `LocalOrchestrator` (using `nuo-agent`, `nuo-model-wire`, and `nuo-desktop`'s own atomic JSON thread store) or through `src/backend/wire.rs` against a local `nuo-server` daemon / remote `ws://` / `wss://` server.

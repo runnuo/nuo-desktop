@@ -213,7 +213,7 @@ mod tests {
         state.show_plugins_drawer = true;
         state.show_model_picker = true;
         state.inspector_open = true;
-        state.plugins = vec![PluginSummary {
+        state.server_plugins = vec![PluginSummary {
             kind: PluginKind::Role,
             id: "developer".to_string(),
             name: "Developer".to_string(),
@@ -254,10 +254,13 @@ mod tests {
                     duration_ms: Some(12),
                     output: "ok".to_string(),
                     ui_view: None,
-                    expanded: true,
                 }],
             },
         ];
+        state
+            .session
+            .ui_view_state
+            .set_card_expanded("call-1".into(), true);
         state.session.pending_permission = Some(PendingPermission {
             thread_id: "t-1".to_string(),
             request: PermissionRequest {
@@ -437,7 +440,6 @@ mod tests {
                     duration_ms: Some(42),
                     output: "ok".into(),
                     ui_view: None,
-                    expanded: false,
                 }],
             },
         ];
@@ -452,6 +454,49 @@ mod tests {
         let stats = ui.stats();
         assert!(stats.overflow.is_empty(), "overflow: {:?}", stats.overflow);
         assert_eq!(stats.duplicate_count, 0);
+    }
+
+    #[test]
+    fn desktop_inventory_survives_disconnect_and_stays_out_of_server_actions_and_config() {
+        let mut ui = Ui::headless().unwrap();
+        let mut state = AppState::default();
+        let before = serde_json::to_value(state.config_snapshot()).unwrap();
+        state.desktop_plugins.active.push("review".into());
+        let _ = crate::state::reducer::apply_event(
+            &mut state,
+            crate::state::UiEvent::PluginInventoryLoaded(vec![PluginSummary {
+                kind: PluginKind::Role,
+                id: "review".into(),
+                name: "Reviewer".into(),
+                runtime: "data".into(),
+                admission: PluginAdmission::Pending,
+            }]),
+        );
+        let input = Input::new((1360., 860.), 1. / 60.);
+        for connected in [true, false] {
+            if !connected {
+                let _ = crate::state::reducer::apply_event(
+                    &mut state,
+                    crate::state::UiEvent::Disconnected,
+                );
+            }
+            state.settings_open = true;
+            state.settings_tab = crate::state::settings::SettingsTab::Plugins;
+            assert!(
+                ui.frame(&input, |f| build(&mut state, f, &input))
+                    .is_empty()
+            );
+            let nodes = ui.snapshot().unwrap().accessibility_nodes();
+            let has = |name| nodes.iter().any(|n| n.name.as_deref() == Some(name));
+            assert!(has("Desktop plugins (1)"));
+            assert!(has("review"));
+            assert_eq!(has("Server plugins (1)"), connected);
+            assert_eq!(has("Approve"), connected);
+            assert_eq!(
+                serde_json::to_value(state.config_snapshot()).unwrap(),
+                before
+            );
+        }
     }
 
     #[test]
@@ -472,7 +517,7 @@ mod tests {
         }];
         state.session.thread_id = Some("t-1".into());
         state.session.available_models = vec![demo_model()];
-        state.plugins = vec![PluginSummary {
+        state.server_plugins = vec![PluginSummary {
             kind: PluginKind::Role,
             id: "developer".into(),
             name: "Developer".into(),

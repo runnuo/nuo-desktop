@@ -4,13 +4,13 @@
 use optics_ui::{Align, Color, FontFamily, Frame, Icon, Insets, Style};
 
 use crate::state::session_view::{
-    ChatMessage, ChatRole, ToolCard, ToolCardStatus, UiViewState, message_matches,
+    ChatMessage, ChatRole, ToolCard, ToolCardStatus, format_tool_header, message_matches,
 };
 use crate::state::{AppState, UserAction};
 use crate::ui::layout::{DOCK_SIDE, LayoutMetrics, metric, text};
 use crate::ui::markdown;
 use crate::ui::theme::{self, Palette};
-use crate::ui::view_renderer;
+use crate::ui::view_renderer::{self, ViewContext};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MatchMark {
@@ -244,7 +244,12 @@ pub fn build(
                                             &p,
                                             idx,
                                             msg,
-                                            &state.session.ui_view_state,
+                                            &state.session.tool_display,
+                                            state.session.workspace_root.as_deref(),
+                                            ViewContext {
+                                                state: &state.session.ui_view_state,
+                                                plugins: &state.desktop_plugins,
+                                            },
                                             marks.get(idx).copied().unwrap_or(MatchMark::None),
                                             &model_label,
                                             content_w,
@@ -280,9 +285,13 @@ pub fn build(
                                                 render_tool_rows(
                                                     f,
                                                     content_w,
-                                                    None,
                                                     &state.session.streaming_tools,
-                                                    &state.session.ui_view_state,
+                                                    &state.session.tool_display,
+                                                    state.session.workspace_root.as_deref(),
+                                                    ViewContext {
+                                                        state: &state.session.ui_view_state,
+                                                        plugins: &state.desktop_plugins,
+                                                    },
                                                     icons,
                                                     actions,
                                                 );
@@ -530,7 +539,9 @@ fn render_message(
     p: &Palette,
     msg_idx: usize,
     msg: &ChatMessage,
-    view_state: &UiViewState,
+    tool_display: &std::collections::BTreeMap<String, nuo_ui_view::ToolDisplaySpec>,
+    workspace_root: Option<&std::path::Path>,
+    view_ctx: ViewContext<'_>,
     mark: MatchMark,
     model_label: &str,
     content_w: f32,
@@ -580,9 +591,10 @@ fn render_message(
                     render_tool_rows(
                         f,
                         content_w,
-                        Some(msg_idx),
                         &msg.tool_cards,
-                        view_state,
+                        tool_display,
+                        workspace_root,
+                        view_ctx,
                         icons,
                         actions,
                     );
@@ -618,9 +630,10 @@ fn render_message(
                     render_tool_rows(
                         f,
                         content_w,
-                        Some(msg_idx),
                         &msg.tool_cards,
-                        view_state,
+                        tool_display,
+                        workspace_root,
+                        view_ctx,
                         icons,
                         actions,
                     );
@@ -669,9 +682,10 @@ fn render_message(
                     render_tool_rows(
                         f,
                         content_w,
-                        Some(msg_idx),
                         &msg.tool_cards,
-                        view_state,
+                        tool_display,
+                        workspace_root,
+                        view_ctx,
                         icons,
                         actions,
                     );
@@ -733,12 +747,14 @@ fn render_reasoning_block(
     f.pop_id();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_tool_rows(
     f: &mut Frame<'_>,
     content_w: f32,
-    msg_idx: Option<usize>,
     cards: &[ToolCard],
-    view_state: &UiViewState,
+    tool_display: &std::collections::BTreeMap<String, nuo_ui_view::ToolDisplaySpec>,
+    workspace_root: Option<&std::path::Path>,
+    view_ctx: ViewContext<'_>,
     icons: crate::ui::icons::IconSet,
     actions: &mut Vec<UserAction>,
 ) {
@@ -747,17 +763,12 @@ fn render_tool_rows(
     f.column().cross(Align::Stretch).gap(1.0).show(|f| {
         for (idx, card) in cards.iter().enumerate() {
             f.push_id_int(idx as i64);
-            let summary_suffix = card
-                .ui_view
-                .as_ref()
-                .and_then(|v| v.summary.as_deref())
-                .map(|s| format!(" · {s}"))
-                .unwrap_or_default();
             let duration = card
                 .duration_ms
                 .map(|ms| format!("{ms}ms"))
                 .unwrap_or_default();
-            let title = format!("{}{summary_suffix}", card.name);
+            let title = format_tool_header(tool_display, workspace_root, card);
+            let expanded = view_ctx.state.card_expanded(card, tool_display);
             let a11y = format!("{title} ({})", card.status.label());
             let (resp, ()) = f
                 .row()
@@ -803,7 +814,7 @@ fn render_tool_rows(
                     }
                     f.push_style(Style::new().with_fg(p.faint));
                     f.icon(
-                        if card.expanded {
+                        if expanded {
                             Icon::ChevronDown
                         } else {
                             Icon::ChevronRight
@@ -813,12 +824,12 @@ fn render_tool_rows(
                     f.pop_style();
                 });
             if resp.clicked {
-                actions.push(UserAction::ToggleToolCard {
-                    msg_idx,
+                actions.push(UserAction::SetToolCardExpanded {
                     tool_id: card.id.clone(),
+                    expanded: !expanded,
                 });
             }
-            if card.expanded {
+            if expanded {
                 f.column()
                     .cross(Align::Stretch)
                     .padding(Insets::trbl(2.0, 0.0, 6.0, 20.0))
@@ -828,7 +839,7 @@ fn render_tool_rows(
                                 f,
                                 &card.id,
                                 view,
-                                view_state,
+                                view_ctx,
                                 content_w - 20.0,
                                 actions,
                             );

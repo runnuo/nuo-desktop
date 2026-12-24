@@ -881,7 +881,7 @@ fn settings_appearance(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<Us
     let mut scale = state.text_scale;
     let opts = optics_ui::SliderOpts {
         step: 0.05,
-        vertical: false,
+        ..Default::default()
     };
     if f.slider_with("Text scale", &mut scale, 0.85, 1.5, &opts) {
         actions.push(UserAction::SetTextScale(scale));
@@ -1186,8 +1186,29 @@ fn settings_plugins(
     icons: IconSet,
 ) {
     let p = theme::palette(f);
+    let local = &state.desktop_plugins;
+    f.text(&format!("Desktop plugins ({})", local.active.len()))
+        .size(text::UI)
+        .weight(530.0)
+        .color(p.text)
+        .show();
+    f.text("Local display settings load at startup. Restart Desktop after changes.")
+        .size(text::SMALL)
+        .color(p.muted)
+        .wrap(true)
+        .show();
+    for id in &local.active {
+        f.text(id).size(text::SMALL).color(p.text).show();
+    }
+    for message in &local.diagnostics {
+        f.text(message)
+            .size(text::SMALL)
+            .color(p.warning)
+            .wrap(true)
+            .show();
+    }
     f.row().items_center().gap(6.0).show(|f| {
-        f.text(&format!("Installed ({})", state.plugins.len()))
+        f.text(&format!("Server plugins ({})", state.server_plugins.len()))
             .size(text::UI)
             .weight(530.0)
             .color(p.text)
@@ -1214,7 +1235,7 @@ fn settings_plugins(
             actions.push(UserAction::TogglePluginsDrawer);
         }
     });
-    plugin_rows(&state.plugins, "", f, actions);
+    plugin_rows(&state.server_plugins, "", f, actions);
 }
 
 fn settings_shortcuts(f: &mut Frame<'_>) {
@@ -1289,7 +1310,7 @@ fn settings_about(state: &AppState, f: &mut Frame<'_>) {
         });
     }
     f.row().height(1.0).bg(p.border_muted).show(|_| {});
-    f.text("Built on nuo-lib Wire 49 and the optics native GPU UI stack. The interface speaks only the Wire protocol over IPC or WebSocket or the embedded local runtime.")
+    f.text("Built on nuo-lib Wire 50 and the optics native GPU UI stack. The interface speaks only the Wire protocol over IPC or WebSocket or the embedded local runtime.")
         .size(text::SMALL)
         .color(p.muted)
         .wrap(true)
@@ -1647,7 +1668,7 @@ fn plugins_modal(
         f,
         input,
         "plugins_modal",
-        "Plugins",
+        "Server plugins",
         DialogSize::XLARGE,
         icons,
         |f| {
@@ -1668,7 +1689,7 @@ fn plugins_modal(
                         f.icon(icons.search, 14.0);
                         f.pop_style();
                         f.field("plugin_search", &mut state.plugin_search_buf)
-                            .placeholder("Search plugins…")
+                            .placeholder("Search server plugins…")
                             .height(28.0)
                             .style(
                                 Style::new()
@@ -1686,7 +1707,8 @@ fn plugins_modal(
                     .height(metric::ROW)
                     .show()
                     .clicked
-                    && let Some(uri) = optics_window::pick_folder(Some("Select Plugin Directory"))
+                    && let Some(uri) =
+                        optics_window::pick_folder(Some("Select server plugin directory"))
                     && let Some(path) = optics_window::file_uri_to_path(&uri)
                 {
                     actions.push(UserAction::InstallPlugin { source: path });
@@ -1712,13 +1734,13 @@ fn plugins_modal(
                         actions.push(UserAction::ReloadPlugins(kind));
                     }
                 }
-                if state.plugins_loading {
+                if state.server_plugins_loading {
                     f.text("loading…").size(text::MICRO).color(p.accent).show();
                 }
             });
             f.row().height(1.0).bg(p.border_muted).show(|_| {});
             let query = state.plugin_search_buf.as_str().trim().to_lowercase();
-            let plugins = state.plugins.clone();
+            let plugins = state.server_plugins.clone();
             f.scroll_area("plugins_scroll").flex(1.0).show(|f| {
                 f.column().cross(Align::Stretch).gap(4.0).show(|f| {
                     plugin_rows(&plugins, &query, f, actions);

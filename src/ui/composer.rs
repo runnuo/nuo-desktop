@@ -16,7 +16,7 @@ const BUILTIN_SLASH: &[(&str, &str)] = &[
     ("new", "Start a new session"),
     ("settings", "Open settings"),
     ("model", "Switch the active model"),
-    ("plugins", "Manage installed plugins"),
+    ("plugins", "Manage server plugins"),
     ("connection", "Manage local and remote connections"),
     ("theme", "Cycle the color scheme"),
     ("find", "Find in the session"),
@@ -257,7 +257,7 @@ pub fn build(
         state.session.model.clone()
     };
     let roles: Vec<(String, String)> = state
-        .plugins
+        .server_plugins
         .iter()
         .filter(|p| p.kind == nuo_protocol::PluginKind::Role)
         .map(|p| (p.id.clone(), p.name.clone()))

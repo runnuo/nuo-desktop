@@ -5,7 +5,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 ALLOWED = {
-    "nuo-desktop": ["nuo-context", "nuo-tool-execution", "nuo-agent", "nuo-authorization", "nuo-host", "nuo-model-wire", "nuo-protocol", "nuo-workspace"],
+    "nuo-desktop": ["nuo-context", "nuo-tool-execution", "nuo-agent", "nuo-authorization", "nuo-host", "nuo-model-wire", "nuo-protocol", "nuo-ui-view", "nuo-workspace"],
 }
 SIBLINGS = {
     "nuo-context": "nuo-agent",
@@ -15,6 +15,7 @@ SIBLINGS = {
     "nuo-host": "nuo-lib",
     "nuo-model-wire": "nuo-lib",
     "nuo-protocol": "nuo-lib",
+    "nuo-ui-view": "nuo-lib",
     "nuo-workspace": "nuo-agent",
 }
 

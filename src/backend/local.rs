@@ -274,6 +274,7 @@ impl LocalOrchestrator {
             commands: Vec::new(),
             round_interrupts: Vec::new(),
             command_catalog: None,
+            tool_display: agent.snapshot_tool_display(),
             watermark_seq: record.revision,
         };
         let lifecycle = Arc::new(RoundLifecycle::new());
