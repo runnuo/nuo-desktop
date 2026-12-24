@@ -17,8 +17,11 @@ env:
 jobs:
   verify:
     name: Desktop and Wire integration
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      CC: clang-19
+      CXX: clang++-19
     defaults:
       run:
         working-directory: runnuo/nuo-desktop
@@ -37,43 +40,31 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          repository: runnuo/nuo-agent
-          ref: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || 'refs/heads/main' }}
-          persist-credentials: false
-          path: runnuo/nuo-agent
-
-      - uses: actions/checkout@v4
-        with:
           repository: runnuo/nuo-server
           ref: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || 'refs/heads/main' }}
           persist-credentials: false
           path: runnuo/nuo-server
 
-      - uses: actions/checkout@v4
-        with:
-          repository: ming2k/optics
-          persist-credentials: false
-          path: optics
-
-      - run: python3 scripts/check_architecture.py
-
       - name: Install native optics build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y meson ninja-build pkg-config libclang-dev \
+          sudo apt-get install -y clang-19 ninja-build pkg-config libclang-19-dev \
             libvulkan-dev libharfbuzz-dev libfontconfig1-dev libwayland-dev \
-            wayland-protocols libxkbcommon-dev
-
-      - name: Build native optics libraries
-        working-directory: optics
-        run: |
-          meson setup build -Dexamples=false
-          meson compile -C build
+            wayland-protocols libxkbcommon-dev libfribidi-dev libfreetype-dev libsystemd-dev spirv-tools
+          pipx install 'meson>=1.8.0'
+          curl --fail --location --retry 3 -o slang.tar.gz \
+            https://github.com/shader-slang/slang/releases/download/v2026.21/slang-2026.21-linux-x86_64.tar.gz
+          echo "691f9341e5bec099eec97ee30a83bcbef541cee7fe3b4de68a821d42f9506c2f  slang.tar.gz" | sha256sum -c -
+          sudo tar -xzf slang.tar.gz -C /usr/local
+          rm slang.tar.gz
+          sudo ldconfig
 
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: rustfmt, clippy
 
+      - run: python3 scripts/dev.py verify-graph
+      - run: python3 scripts/check_architecture.py
       - name: rustfmt
         run: cargo fmt --check -p nuo-desktop
 
@@ -88,7 +79,13 @@ jobs:
       - run: cargo nextest run --locked --workspace --profile e2e
 
       - name: build binary
-        run: cargo build --locked --bin nuo-desktop
+        run: |
+          cargo build --locked --bin nuo-desktop
+          readelf -d target/debug/nuo-desktop > "$RUNNER_TEMP/desktop.dynamic"
+          if grep -q 'liboptics_' "$RUNNER_TEMP/desktop.dynamic"; then
+            echo "Desktop release graph requires static Optics" >&2
+            exit 1
+          fi
 
       - run: cargo build --locked --bin nuo-server
         working-directory: runnuo/nuo-server

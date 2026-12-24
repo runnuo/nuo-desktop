@@ -3,3 +3,6 @@
 .DS_Store
 .env
 /.nuo
+
+/.cargo/*
+!/.cargo/nuo-local.toml

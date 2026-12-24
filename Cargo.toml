@@ -16,20 +16,20 @@ path = "src/main.rs"
 futures = "0.3"
 tokio-util = { version = "0.7", features = ["codec"] }
 netune = { git = "https://github.com/ming2k/netune.git", tag = "v0.1.4" }
-nuo-workspace = { path = "../nuo-agent/crates/nuo-workspace", features = ["local"] }
-nuo-authorization = { path = "../nuo-agent/crates/nuo-authorization" }
-nuo-context = { path = "../nuo-agent/crates/nuo-context" }
-nuo-tool-execution = { path = "../nuo-agent/crates/nuo-tool-execution" }
-nuo-agent = { path = "../nuo-agent/crates/nuo-agent" }
-nuo-host = { path = "../nuo-lib/crates/nuo-host", features = ["clipboard", "websocket"] }
-nuo-protocol = { path = "../nuo-lib/crates/nuo-protocol", features = ["wire"] }
-nuo-ui-view = { path = "../nuo-lib/crates/nuo-ui-view" }
-nuo-model-wire = { path = "../nuo-lib/crates/nuo-model-wire" }
+nuo-workspace = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2", features = ["local"] }
+nuo-authorization = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
+nuo-context = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
+nuo-tool-execution = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
+nuo-agent = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
+nuo-host = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2", features = ["clipboard", "websocket"] }
+nuo-protocol = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2", features = ["wire"] }
+nuo-ui-view = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2" }
+nuo-model-wire = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2" }
 
 # Optics native GPU 2D/UI stack (Linux/Wayland primary target for M0/M1)
-optics-app = { path = "../../optics/crates/optics-app" }
-optics-ui = { path = "../../optics/crates/optics-ui" }
-optics-window = { path = "../../optics/crates/optics-window" }
+optics-app = { features = ["static"], git = "https://github.com/ming2k/optics", tag = "v0.0.122" }
+optics-ui = { git = "https://github.com/ming2k/optics", tag = "v0.0.122" }
+optics-window = { git = "https://github.com/ming2k/optics", tag = "v0.0.122" }
 
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
@@ -39,10 +39,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 
 [build-dependencies]
-optics-build = { path = "../../optics/crates/optics-build" }
+optics-build = { git = "https://github.com/ming2k/optics", tag = "v0.0.122" }
 
 [dev-dependencies]
-nuo-host = { path = "../nuo-lib/crates/nuo-host", features = ["test-path-override"] }
+nuo-host = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2", features = ["test-path-override"] }
 tempfile = "3"
 
 [lints.rust]
@@ -86,10 +86,3 @@ debug = false
 strip = "symbols"
 lto = "thin"
 codegen-units = 1
-
-# Embedded Agent uses the same protocol types as this native client's Wire
-# adapter. Unify its tagged dependencies with Desktop's sibling checkout.
-[patch."https://github.com/runnuo/nuo-lib.git"]
-nuo-host = { path = "../nuo-lib/crates/nuo-host" }
-nuo-protocol = { path = "../nuo-lib/crates/nuo-protocol" }
-nuo-tool-sdk = { path = "../nuo-lib/crates/nuo-tool-sdk" }

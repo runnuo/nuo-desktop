@@ -68,9 +68,9 @@ See [ADR-0001](docs/adr/0001-desktop-dual-mode-host-and-optics-architecture.md),
 
 ## Local Build & Run (Linux/Wayland)
 
-Prerequisites:
-- Sibling checkouts `../nuo-lib` and `../nuo-agent`
-- Sibling checkout `../../optics` with Meson build compiled (`meson compile -C ../../optics/build`)
+Cargo resolves the Nuo libraries and Optics from release tags. The default build links the pinned Optics archives. Install Meson 1.8+, Ninja, pkg-config, Clang 19+ or GCC 15+, libclang, Slang (`slangc`), SPIR-V tools and the native development libraries listed in [CI](.github/workflows/ci.yml). Optics builds the native libraries in its cache on first use.
+
+The linked development checkout uses shared libraries from `../../optics/build`. Prepare them with `meson setup ../../optics/build ../../optics -Ddefault_library=both -Dtests=false -Dexamples=false` once and `meson compile -C ../../optics/build` after native changes.
 
 ```bash
 # Run unit + headless UI + embedded backend tests
@@ -118,3 +118,17 @@ Run from this checkout with the daemon sources and their build dependencies alon
 (cd ../nuo-server && cargo build --locked --bin nuo-server)
 python3 ../nuo-server/scripts/check_wire.py --peer python3 scripts/check_wire.py
 ```
+
+## Linked development checkout
+
+For development across repositories, check out `nuo-lib` alongside this repository and follow the [worktree guide](https://github.com/runnuo/nuo-lib/blob/main/docs/dev/worktrees.md). Run these commands once from a clean main checkout with the shared tooling available.
+
+```sh
+python3 scripts/dev.py setup
+git worktree add -b local ../nuo-desktop-local main
+cd ../nuo-desktop-local
+python3 scripts/dev.py setup
+python3 scripts/dev.py doctor
+```
+
+Keep the generated lockfile and any local Netune pin adjustment unstaged. Use `python3 scripts/dev.py verify-graph` to verify the locked dependency graph before promotion.
