@@ -121,12 +121,12 @@ python3 ../nuo-server/scripts/check_wire.py --peer python3 scripts/check_wire.py
 
 ## Linked development checkout
 
-For development across repositories, check out `nuo-lib` alongside this repository and follow the [worktree guide](https://github.com/runnuo/nuo-lib/blob/main/docs/dev/worktrees.md). Run these commands once from a clean main checkout with the shared tooling available.
+Develop in `runnuo/nuo-desktop` on branch `local`. Keep `main` in
+`runnuo-release/nuo-desktop`. Follow the [worktree guide](https://github.com/runnuo/nuo-lib/blob/main/docs/dev/guides/worktrees.md)
+for initial setup. From the development checkout run
 
 ```sh
-python3 scripts/dev.py setup
-git worktree add -b local ../nuo-desktop-local main
-cd ../nuo-desktop-local
+git status --short --branch
 python3 scripts/dev.py setup
 python3 scripts/dev.py doctor
 ```
