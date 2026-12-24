@@ -2,7 +2,7 @@
 
 Native GPU-accelerated desktop workbench for **Nuo**, built on [`nuo-lib`](../nuo-lib) and [`optics`](../../optics).
 
-[Local verification](docs/dev/local-verification.md)
+[Local verification](docs/dev/guides/local-verification.md)
 
 [Icon set](docs/dev/screenshots/icons.png) · [First launch](docs/dev/screenshots/welcome.png) · [Workspace](docs/dev/screenshots/workspace.png) · [Empty session](docs/dev/screenshots/new-session.png) · [Conversation](docs/dev/screenshots/session.png) · [Compact layout](docs/dev/screenshots/compact.png)
 
@@ -132,3 +132,5 @@ python3 scripts/dev.py doctor
 ```
 
 Keep the generated lockfile and any local Netune pin adjustment unstaged. Use `python3 scripts/dev.py verify-graph` to verify the locked dependency graph before promotion.
+
+[Project governance](docs/governance.md)
