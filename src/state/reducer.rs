@@ -1005,6 +1005,7 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
                 }
                 switch_editor(state, None);
                 state.session.clear();
+                return vec![BackendCmd::UnsubscribeThread, save_config(state)];
             }
             vec![save_config(state)]
         }

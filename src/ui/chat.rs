@@ -1,7 +1,7 @@
 //! Session page: compact header, centered OpenCode-style timeline (right-aligned
 //! user bubbles, flat assistant prose, compact tool/reasoning rows), find bar.
 
-use optics_ui::{Align, Color, FontFamily, Frame, Icon, Insets, Style};
+use optics_ui::{Align, Color, FontFamily, Frame, Insets, Style};
 
 use crate::state::session_view::{
     ChatMessage, ChatRole, ToolCard, ToolCardStatus, format_tool_header, message_matches,
@@ -90,6 +90,7 @@ pub fn build(
                             .color(p.faint)
                             .show();
                     }
+                    f.push_style(Style::new().with_font_size(16.0).with_fg(p.muted));
                     if f.icon_action("chat_find_toggle", icons.search)
                         .tooltip("Find in session (Ctrl+F)")
                         .active(state.find.open)
@@ -109,6 +110,16 @@ pub fn build(
                     {
                         actions.push(UserAction::CopyTranscript);
                     }
+                    if state.tabs.open.len() == 1
+                        && f.icon_action("close_only_session", icons.close)
+                            .tooltip("Close session (Ctrl+W)")
+                            .size(28.0, metric::ROW)
+                            .show()
+                            .clicked
+                    {
+                        actions.push(UserAction::TabClose(0));
+                    }
+                    f.pop_style();
                 });
             f.pop_id();
 
@@ -190,14 +201,8 @@ pub fn build(
 
             f.spacer(2.0);
 
-            if state.session.messages.is_empty()
-                && state.session.streaming_text.is_empty()
-                && state.session.streaming_reasoning.is_empty()
-                && state.session.streaming_tools.is_empty()
-                && state.session.commands.is_empty()
-                && !state.session.is_streaming
-            {
-                render_empty(f, &p, state, actions);
+            if empty(state) {
+                render_empty(f, &p, state, metrics);
                 return;
             }
 
@@ -341,80 +346,134 @@ pub(super) fn welcome(
     let p = theme::palette(f);
     let icons = state.icons;
     let workspace = state.workspace_path.display().to_string();
-    let width = metrics.content_w.min(480.0);
+    let width = metrics.content_w.min(432.0);
     let ready = matches!(state.connection, ConnectionState::Ready { .. });
     let connecting = matches!(state.connection, ConnectionState::Connecting { .. });
+    let compact = metrics.window_h < 620.0;
     f.column()
         .flex(1.0)
         .align(Align::Center)
         .cross(Align::Center)
-        .gap(14.0)
+        .gap(if compact { 12.0 } else { 22.0 })
         .show(|f| {
-            f.push_style(Style::new().with_fg(p.accent));
-            f.icon(icons.brand, 36.0);
-            f.pop_style();
-            f.text("Start a session")
-                .size(24.0)
-                .weight(600.0)
-                .color(p.text)
-                .show();
-            f.row()
-                .width(width)
-                .items_center()
-                .gap(8.0)
-                .padding_xy(12.0, 10.0)
-                .bg(p.layer1)
-                .corner_radii(metric::RADIUS_LG)
+            f.column()
+                .cross(Align::Center)
+                .gap(if compact { 6.0 } else { 12.0 })
                 .show(|f| {
-                    f.icon(icons.folder, 16.0);
-                    f.column()
-                        .flex(1.0)
-                        .gap(2.0)
-                        .cross(Align::Stretch)
+                    f.push_style(Style::new().with_fg(p.accent));
+                    f.icon(icons.brand, if compact { 36.0 } else { 54.0 });
+                    f.pop_style();
+                    f.text("Welcome to Nuo")
+                        .size(if compact { 22.0 } else { 27.0 })
+                        .weight(600.0)
+                        .color(p.text)
+                        .show();
+                });
+            f.column()
+                .width(width)
+                .cross(Align::Stretch)
+                .gap(10.0)
+                .show(|f| {
+                    let (picker, ()) = f
+                        .row()
+                        .id_label("choose_workspace", "Change workspace")
+                        .tooltip(&workspace)
+                        .items_center()
+                        .gap(12.0)
+                        .padding_xy(14.0, 14.0)
+                        .bg(p.composer_fill)
+                        .border_width(1.0)
+                        .border(p.border)
+                        .style(
+                            Style::new()
+                                .with_bg_hover(p.layer2)
+                                .with_bg_pressed(p.layer3),
+                        )
+                        .corner_radii(metric::RADIUS_LG)
                         .show(|f| {
-                            f.text(super::project_name(&workspace))
-                                .weight(560.0)
-                                .size(text::PROSE)
-                                .ellipsis()
-                                .show();
-                            f.text(&workspace)
-                                .size(text::SMALL)
-                                .color(p.muted)
-                                .ellipsis()
-                                .show();
+                            f.column()
+                                .width(38.0)
+                                .height(38.0)
+                                .cross(Align::Center)
+                                .align(Align::Center)
+                                .bg(p.accent.with_alpha(30))
+                                .corner_radii(11.0)
+                                .show(|f| {
+                                    f.push_style(Style::new().with_fg(p.accent));
+                                    f.icon(icons.folder, 21.0);
+                                    f.pop_style();
+                                });
+                            f.column()
+                                .flex(1.0)
+                                .gap(3.0)
+                                .cross(Align::Stretch)
+                                .show(|f| {
+                                    f.text(super::project_name(&workspace))
+                                        .size(text::PROSE)
+                                        .weight(590.0)
+                                        .color(p.text)
+                                        .ellipsis()
+                                        .show();
+                                    f.text(&workspace)
+                                        .size(text::SMALL)
+                                        .color(p.muted)
+                                        .ellipsis()
+                                        .show();
+                                });
+                            f.push_style(Style::new().with_fg(p.muted));
+                            f.text("Change").size(text::SMALL).color(p.muted).show();
+                            f.icon(icons.right, 14.0);
+                            f.pop_style();
                         });
-                    if f.action("Change")
-                        .id("choose_workspace")
-                        .subtle()
-                        .height(28.0)
-                        .show()
-                        .clicked
-                    {
+                    if picker.clicked {
                         super::choose_workspace(actions);
                     }
+                    let label = if ready {
+                        "New session"
+                    } else if connecting {
+                        "Connecting…"
+                    } else {
+                        "Connect to a backend"
+                    };
+                    let ink = if p.dark { p.bg_deep } else { p.bg_base };
+                    let (start, ()) = f
+                        .row()
+                        .id_label("start_session", label)
+                        .height(42.0)
+                        .align(Align::Center)
+                        .items_center()
+                        .gap(8.0)
+                        .corner_radii(12.0)
+                        .disabled(connecting)
+                        .tooltip(if ready {
+                            "Start a session (Ctrl+N)"
+                        } else {
+                            "Connections"
+                        })
+                        .bg(p.accent)
+                        .style(
+                            Style::new()
+                                .with_bg_hover(p.accent_hover)
+                                .with_bg_pressed(p.accent.lerp(ink, 0.12)),
+                        )
+                        .show(|f| {
+                            f.push_style(Style::new().with_fg(ink));
+                            f.icon(if ready { icons.plus } else { icons.plug }, 17.0);
+                            f.pop_style();
+                            f.text(label)
+                                .size(text::PROSE)
+                                .weight(570.0)
+                                .color(ink)
+                                .show();
+                        });
+                    if start.clicked && !connecting {
+                        actions.push(if ready {
+                            UserAction::CreateThread
+                        } else {
+                            UserAction::ToggleConnectionPanel
+                        });
+                    }
                 });
-            let label = if ready {
-                "New session"
-            } else if connecting {
-                "Connecting…"
-            } else {
-                "Connect to a backend"
-            };
-            if f.action(label)
-                .id("start_session")
-                .icon(if ready { icons.plus } else { icons.plug })
-                .height(34.0)
-                .primary()
-                .disabled(connecting)
-                .show()
-                .clicked
-            {
-                actions.push(if ready {
-                    UserAction::CreateThread
-                } else {
-                    UserAction::ToggleConnectionPanel
-                });
-            }
             if ready && !state.threads.is_empty() {
                 f.column()
                     .width(width)
@@ -425,11 +484,12 @@ pub(super) fn welcome(
                             .color(p.muted)
                             .size(text::SMALL)
                             .show();
-                        for thread in state.threads.iter().take(3) {
+                        for thread in state.threads.iter().take(if compact { 2 } else { 3 }) {
                             f.push_id(&thread.id);
                             let (response, ()) = f
                                 .row()
                                 .id_label("resume", &thread.title)
+                                .tooltip(&thread.workspace)
                                 .height(34.0)
                                 .padding_xy(8.0, 0.0)
                                 .items_center()
@@ -441,6 +501,9 @@ pub(super) fn welcome(
                                         .with_bg_pressed(p.pressed),
                                 )
                                 .show(|f| {
+                                    f.push_style(Style::new().with_fg(p.faint));
+                                    f.icon(icons.history, 16.0);
+                                    f.pop_style();
                                     f.text(&thread.title)
                                         .size(text::UI)
                                         .flex(1.0)
@@ -463,20 +526,26 @@ pub(super) fn welcome(
         });
 }
 
-fn render_empty(
-    f: &mut Frame<'_>,
-    p: &Palette,
-    state: &mut AppState,
-    actions: &mut Vec<UserAction>,
-) {
+pub(super) fn empty(state: &AppState) -> bool {
+    let session = &state.session;
+    session.messages.is_empty()
+        && session.streaming_text.is_empty()
+        && session.streaming_reasoning.is_empty()
+        && session.streaming_tools.is_empty()
+        && session.commands.is_empty()
+        && !session.is_streaming
+}
+
+fn render_empty(f: &mut Frame<'_>, p: &Palette, state: &mut AppState, metrics: &LayoutMetrics) {
+    let compact = metrics.window_h < 610.0;
     f.column()
         .flex(1.0)
-        .align(Align::Center)
+        .align(if compact { Align::Center } else { Align::End })
         .cross(Align::Center)
         .gap(12.0)
         .show(|f| {
             f.push_style(Style::new().with_fg(p.accent));
-            f.icon(state.icons.brand, 34.0);
+            f.icon(state.icons.brand, 40.0);
             f.pop_style();
             f.text("What shall we build?")
                 .size(22.0)
@@ -489,7 +558,12 @@ fn render_empty(
             } else {
                 "Type a request or choose a starting point."
             };
-            f.text(caption).color(p.muted).size(text::UI).show();
+            f.text(caption)
+                .max_width(metrics.content_w)
+                .align(Align::Center)
+                .color(p.muted)
+                .size(text::UI)
+                .show();
             let starters = if local {
                 [
                     ("Explain", "Explain how this code works:\n"),
@@ -513,9 +587,20 @@ fn render_empty(
                 ]
             };
             f.row().gap(6.0).show(|f| {
-                for (label, prompt) in starters {
+                for ((label, prompt), icon) in starters.into_iter().zip([
+                    state.icons.search,
+                    state.icons.check,
+                    state.icons.tasks,
+                ]) {
                     if f.action(label)
-                        .height(30.0)
+                        .icon(icon)
+                        .style(
+                            Style::new()
+                                .with_bg(p.layer1)
+                                .with_border_width(0.0)
+                                .with_padding(10.0),
+                        )
+                        .height(32.0)
                         .disabled(!state.composer_buf.as_str().trim().is_empty())
                         .tooltip(prompt)
                         .show()
@@ -524,12 +609,10 @@ fn render_empty(
                         state.composer_buf.set(prompt);
                     }
                 }
-                if state.text_scale < 1.2
-                    && f.action("Commands").subtle().height(30.0).show().clicked
-                {
-                    actions.push(UserAction::OpenPalette);
-                }
             });
+            if !compact {
+                f.spacer(12.0);
+            }
         });
 }
 
@@ -790,7 +873,7 @@ fn render_tool_rows(
                         }
                         ToolCardStatus::Done => {
                             f.push_style(Style::new().with_fg(p.success));
-                            f.icon(Icon::Check, 14.0);
+                            f.icon(icons.check, 14.0);
                             f.pop_style();
                         }
                         ToolCardStatus::Failed | ToolCardStatus::Denied => {
@@ -813,14 +896,7 @@ fn render_tool_rows(
                         f.text(&duration).size(text::MICRO).color(p.faint).show();
                     }
                     f.push_style(Style::new().with_fg(p.faint));
-                    f.icon(
-                        if expanded {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        },
-                        14.0,
-                    );
+                    f.icon(if expanded { icons.down } else { icons.right }, 14.0);
                     f.pop_style();
                 });
             if resp.clicked {

@@ -1197,6 +1197,20 @@ fn settings_plugins(
         .color(p.muted)
         .wrap(true)
         .show();
+    for row in local.extensions.describe(
+        crate::platform::plugins::EXTENSION_HOST,
+        state
+            .session
+            .tool_display
+            .values()
+            .filter_map(|s| s.ui.as_ref()),
+    ) {
+        f.text(&row)
+            .size(text::SMALL)
+            .color(p.text)
+            .wrap(true)
+            .show();
+    }
     for id in &local.active {
         f.text(id).size(text::SMALL).color(p.text).show();
     }

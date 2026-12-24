@@ -67,7 +67,7 @@ impl Palette {
         let mut palette = Self::base(dark);
         palette.accent = accent_color(accent, dark);
         palette.accent_hover = accent_hover(accent, dark);
-        palette.selection = palette.accent.with_alpha(if dark { 64 } else { 28 });
+        palette.selection = palette.accent.with_alpha(if dark { 36 } else { 26 });
         palette
     }
 
@@ -84,40 +84,40 @@ impl Palette {
         palette.success = theme.success();
         palette.danger = theme.error();
         palette.warning = theme.warning();
-        palette.selection = palette.accent.with_alpha(if dark { 64 } else { 28 });
+        palette.selection = palette.accent.with_alpha(if dark { 36 } else { 26 });
         palette
     }
 
     fn base(dark: bool) -> Self {
         if dark {
-            let accent = Color::rgba(118, 152, 253, 255);
+            let accent = Color::rgba(145, 167, 255, 255);
             let overlay_shadow = Shadow::new(0.0, 18.0, 48.0, 0.0, Color::rgba(0, 0, 0, 128));
             let raised_shadow = Shadow::new(0.0, 4.0, 16.0, 0.0, Color::rgba(0, 0, 0, 96));
             Self {
                 dark,
-                bg_deep: Color::rgba(16, 16, 18, 255),
-                bg_base: Color::rgba(25, 25, 28, 255),
-                layer1: Color::rgba(39, 39, 43, 255),
-                layer2: Color::rgba(46, 46, 46, 255),
-                layer3: Color::rgba(58, 58, 58, 255),
-                text: Color::rgba(250, 250, 250, 255),
-                muted: Color::rgba(174, 174, 174, 255),
-                faint: Color::rgba(148, 148, 156, 255),
-                icon_muted: Color::rgba(148, 148, 156, 255),
+                bg_deep: Color::rgba(23, 24, 29, 255),
+                bg_base: Color::rgba(30, 31, 37, 255),
+                layer1: Color::rgba(41, 43, 51, 255),
+                layer2: Color::rgba(48, 50, 60, 255),
+                layer3: Color::rgba(59, 62, 73, 255),
+                text: Color::rgba(246, 247, 251, 255),
+                muted: Color::rgba(187, 190, 202, 255),
+                faint: Color::rgba(148, 153, 170, 255),
+                icon_muted: Color::rgba(148, 153, 170, 255),
                 border: Color::rgba(255, 255, 255, 26),
                 border_muted: Color::rgba(255, 255, 255, 20),
                 hover: Color::rgba(255, 255, 255, 15),
                 pressed: Color::rgba(255, 255, 255, 26),
                 accent,
                 accent_hover: Color::rgba(162, 188, 255, 255),
-                success: Color::rgba(107, 213, 134, 255),
+                success: Color::rgba(91, 205, 160, 255),
                 danger: Color::rgba(241, 116, 113, 255),
                 warning: Color::rgba(242, 207, 118, 255),
                 scrim: Color::rgba(0, 0, 0, 153),
-                composer_fill: Color::rgba(39, 39, 43, 255),
-                dialog_fill: Color::rgba(39, 39, 43, 255),
-                inline_code_bg: Color::rgba(46, 46, 46, 255),
-                code_bg: Color::rgba(39, 39, 43, 255),
+                composer_fill: Color::rgba(41, 43, 51, 255),
+                dialog_fill: Color::rgba(41, 43, 51, 255),
+                inline_code_bg: Color::rgba(48, 50, 60, 255),
+                code_bg: Color::rgba(41, 43, 51, 255),
                 selection: accent.with_alpha(64),
                 overlay_shadow,
                 raised_shadow,
@@ -128,12 +128,12 @@ impl Palette {
             let raised_shadow = Shadow::new(0.0, 2.0, 10.0, 0.0, Color::rgba(0, 0, 0, 24));
             Self {
                 dark,
-                bg_deep: Color::rgba(250, 250, 250, 255),
+                bg_deep: Color::rgba(246, 247, 251, 255),
                 bg_base: Color::rgba(255, 255, 255, 255),
-                layer1: Color::rgba(250, 250, 250, 255),
+                layer1: Color::rgba(246, 247, 251, 255),
                 layer2: Color::rgba(242, 242, 242, 255),
                 layer3: Color::rgba(238, 238, 238, 255),
-                text: Color::rgba(25, 25, 28, 255),
+                text: Color::rgba(30, 31, 37, 255),
                 muted: Color::rgba(92, 92, 92, 255),
                 faint: Color::rgba(106, 106, 114, 255),
                 icon_muted: Color::rgba(106, 106, 114, 255),
@@ -148,9 +148,9 @@ impl Palette {
                 warning: Color::rgba(203, 159, 52, 255),
                 scrim: Color::rgba(0, 0, 0, 102),
                 composer_fill: Color::rgba(255, 255, 255, 255),
-                dialog_fill: Color::rgba(250, 250, 250, 255),
+                dialog_fill: Color::rgba(246, 247, 251, 255),
                 inline_code_bg: Color::rgba(242, 242, 242, 255),
-                code_bg: Color::rgba(250, 250, 250, 255),
+                code_bg: Color::rgba(246, 247, 251, 255),
                 selection: accent.with_alpha(28),
                 overlay_shadow,
                 raised_shadow,
@@ -163,7 +163,7 @@ fn accent_color(accent: AccentChoice, dark: bool) -> Color {
     match accent {
         AccentChoice::Blue => {
             if dark {
-                Color::rgba(118, 152, 253, 255)
+                Color::rgba(145, 167, 255, 255)
             } else {
                 Color::rgba(59, 92, 246, 255)
             }
@@ -177,7 +177,7 @@ fn accent_color(accent: AccentChoice, dark: bool) -> Color {
         }
         AccentChoice::Emerald => {
             if dark {
-                Color::rgba(107, 213, 134, 255)
+                Color::rgba(91, 205, 160, 255)
             } else {
                 Color::rgba(25, 139, 67, 255)
             }
@@ -242,14 +242,14 @@ impl ThemeMode {
             .with_success(p.success)
             .with_warning(p.warning)
             .with_overlay_shadow(p.overlay_shadow)
-            .with_corner_radius(6.0)
+            .with_corner_radius(8.0)
             .with_border_width(1.0)
             .with_padding(8.0)
             .with_gap(8.0)
             .with_font_size(13.0)
             .with_font_size_sm(12.0)
             .with_font_size_lg(15.0)
-            .with_icon_size(16.0)
+            .with_icon_size(18.0)
     }
 }
 

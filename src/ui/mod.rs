@@ -1,7 +1,6 @@
 //! Immediate-mode `optics-ui` view layer (`[INV-DESK-03]`).
 //!
-//! Purely builds widgets on `&mut optics_ui::Frame` with zero direct IO so the
-//! entire view can be exercised via `optics_ui::Ui::headless()` in CI.
+//! The workbench can be exercised with `optics_ui::Ui::headless()` in CI.
 
 mod chat;
 mod composer;
@@ -124,7 +123,7 @@ pub fn build(state: &mut AppState, frame: &mut Frame<'_>, input: &Input) -> Vec<
                                         f.column()
                                             .cross(Align::Stretch)
                                             .gap(6.0)
-                                            .padding(Insets::trbl(0.0, 0.0, 8.0, 0.0))
+                                            .padding(Insets::trbl(0.0, 0.0, 16.0, 0.0))
                                             .show(|f| {
                                                 overlays::checkpoints(
                                                     metrics.dock_w,
@@ -140,6 +139,9 @@ pub fn build(state: &mut AppState, frame: &mut Frame<'_>, input: &Input) -> Vec<
                                                     &metrics,
                                                 );
                                             });
+                                        if chat::empty(state) && metrics.window_h >= 610.0 {
+                                            flex_spacer(f);
+                                        }
                                     });
                             });
                     });
@@ -637,7 +639,7 @@ mod tests {
             let nodes = ui.snapshot().unwrap().accessibility_nodes();
             let connection = nodes
                 .iter()
-                .find(|n| n.name.as_deref() == Some("● Offline"))
+                .find(|n| n.name.as_deref() == Some("Offline"))
                 .unwrap();
             assert!(
                 connection.bounds.x + connection.bounds.w <= w - 60.,
@@ -679,37 +681,71 @@ mod tests {
         );
     }
 
-    #[test]
-    fn starter_click_populates_an_editable_draft_without_submitting() {
+    fn click_named(ui: &mut Ui, state: &mut AppState, name: &str) -> Vec<UserAction> {
         use optics_ui::MouseButton;
-        let mut ui = Ui::headless().unwrap();
-        let mut state = AppState::new(&StartupMode::Local, None, Vec::new());
-        state.session.thread_id = Some("a".into());
-        let input = Input::new((1200., 780.), 1. / 60.);
-        ui.frame(&input, |f| build(&mut state, f, &input));
+        let input = Input::new((1118., 740.), 1. / 60.);
+        ui.frame(&input, |f| build(state, f, &input));
         let snap = ui.snapshot().unwrap();
         let rect = snap
             .accessibility_nodes()
             .into_iter()
-            .find(|n| n.name.as_deref() == Some("Explore"))
+            .filter(|n| n.name.as_deref() == Some(name))
+            .max_by(|a, b| a.bounds.w.total_cmp(&b.bounds.w))
             .unwrap()
             .bounds;
         ui.activate(&snap).unwrap();
+        let mut actions = Vec::new();
         for down in [true, false] {
-            let mut input = Input::new((1200., 780.), 1. / 60.);
+            let mut input = Input::new((1118., 740.), 1. / 60.);
             input
                 .set_cursor(rect.x + rect.w / 2., rect.y + rect.h / 2.)
                 .set_mouse_down(MouseButton::Left, down)
                 .set_mouse_pressed(MouseButton::Left, down)
                 .set_mouse_released(MouseButton::Left, !down);
-            assert!(
-                ui.frame(&input, |f| build(&mut state, f, &input))
-                    .is_empty()
-            );
+            actions.extend(ui.frame(&input, |f| build(state, f, &input)));
             let snap = ui.snapshot().unwrap();
             ui.activate(&snap).unwrap();
         }
+        actions
+    }
+
+    #[test]
+    fn starter_click_populates_an_editable_draft_without_submitting() {
+        let mut ui = Ui::headless().unwrap();
+        let mut state = AppState::new(&StartupMode::Local, None, Vec::new());
+        state.session.thread_id = Some("a".into());
+        assert!(click_named(&mut ui, &mut state, "Explore").is_empty());
         assert!(state.composer_buf.as_str().starts_with("Explain"));
+    }
+
+    #[test]
+    fn landing_routes_actions_by_connection_state() {
+        let mut ui = Ui::headless().unwrap();
+        let mut state = AppState::new(&StartupMode::Local, None, Vec::new());
+        assert_eq!(
+            click_named(&mut ui, &mut state, "Connect to a backend"),
+            [UserAction::ToggleConnectionPanel]
+        );
+        state.connection = crate::state::ConnectionState::Connecting {
+            label: "Connecting".into(),
+        };
+        assert!(click_named(&mut ui, &mut state, "Connecting…").is_empty());
+        state.connection = crate::state::ConnectionState::Ready {
+            kind: crate::state::ActiveBackendKind::Local,
+            endpoint: "in-process".into(),
+        };
+        assert_eq!(
+            click_named(&mut ui, &mut state, "New session"),
+            [UserAction::CreateThread]
+        );
+        assert_eq!(
+            click_named(&mut ui, &mut state, "Commands"),
+            [UserAction::OpenPalette]
+        );
+        assert_eq!(
+            click_named(&mut ui, &mut state, "Settings"),
+            [UserAction::OpenSettings]
+        );
     }
 
     #[test]

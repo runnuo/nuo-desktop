@@ -65,6 +65,23 @@ split-debuginfo = "unpacked"
 opt-level = 1
 debug = false
 
+# Fast-iteration profile used by `scripts/dev/build-and-install.sh`: incremental
+# and parallel codegen with no LTO, still optimized so the UI matches the
+# shipped binary. `profile.release` stays the shipping profile.
+[profile.dev_fast]
+inherits = "release"
+opt-level = 2
+debug = 1
+split-debuginfo = "unpacked"
+incremental = true
+codegen-units = 16
+lto = false
+strip = "none"
+
+[profile.dev_fast.package."*"]
+opt-level = 1
+debug = false
+
 [profile.release]
 strip = "symbols"
 lto = "thin"

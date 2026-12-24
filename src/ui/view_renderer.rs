@@ -73,7 +73,30 @@ pub fn render(
         f.pop_id();
         return;
     }
-    render_node(f, scope, &view.root, ctx, width, actions);
+    if view
+        .link_list_contract()
+        .is_some_and(|contract| ctx.plugins.extensions.active().contains(contract))
+        && let UiNode::List {
+            id,
+            items,
+            caption,
+            truncated,
+        } = &view.root
+    {
+        f.push_id(id);
+        render_list(
+            f,
+            items,
+            caption.as_deref(),
+            *truncated,
+            ctx.plugins.list_intent(),
+            true,
+            actions,
+        );
+        f.pop_id();
+    } else {
+        render_node(f, scope, &view.root, ctx, width, actions);
+    }
     f.pop_id();
 }
 
@@ -463,11 +486,11 @@ fn render_node(
             f.push_id(id);
             render_list(
                 f,
-                &p,
                 items,
                 caption.as_deref(),
                 *truncated,
                 ctx.plugins.list_intent(),
+                false,
                 actions,
             );
             f.pop_id();
@@ -681,13 +704,14 @@ fn intent_payload(intent: &UiIntent) -> (&'static str, std::borrow::Cow<'_, str>
 
 fn render_list(
     f: &mut Frame<'_>,
-    p: &Palette,
     items: &[UiListItem],
     caption: Option<&str>,
     truncated: bool,
     list_intent: ListIntent,
+    cards: bool,
     actions: &mut Vec<UserAction>,
 ) {
+    let p = &theme::palette(f);
     f.column().cross(Align::Stretch).gap(4.0).show(|f| {
         if let Some(cap) = caption {
             f.text(cap)
@@ -698,9 +722,25 @@ fn render_list(
         }
         for (idx, item) in items.iter().enumerate() {
             f.push_id_int(idx as i64);
-            f.column().cross(Align::Stretch).gap(1.0).show(|f| {
+            let row = f.column().cross(Align::Stretch);
+            let row = if cards {
+                row.gap(6.0)
+                    .padding(10.0)
+                    .bg(p.layer1)
+                    .border(p.border_muted)
+                    .border_width(1.0)
+                    .corner_radii(metric::RADIUS_LG)
+            } else {
+                row.gap(1.0)
+            };
+            row.show(|f| {
                 f.row().cross(Align::Start).gap(6.0).show(|f| {
+                    let rank;
                     let prefix = match item.checked {
+                        None if cards => {
+                            rank = format!("#{}", idx + 1);
+                            &rank
+                        }
                         Some(true) => "[x]",
                         Some(false) => "[ ]",
                         None => "•",
@@ -1057,6 +1097,24 @@ mod tests {
                 .filter_map(|node| node.name)
                 .collect();
             assert_eq!(names, ["plain"]);
+        }
+    }
+
+    #[test]
+    fn link_cards_require_the_exact_contract() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("links.json"),r#"{"schema_version":1,"host":"desktop","host_api":1,"id":"links","version":1,"contract":"web.search@1","renderer":"link_cards"}"#).unwrap();
+        let mut plugins = DesktopPlugins::default();
+        plugins.extensions = nuo_host::extensions::Registry::load(
+            root.path(),
+            crate::platform::plugins::EXTENSION_HOST,
+        );
+        let mut view: UiView = serde_json::from_str(nuo_ui_view::LINK_LIST_FIXTURE).unwrap();
+        for (version, cards) in [("web.search@1", true), ("web.search@2", false)] {
+            view.contract = Some(version.into());
+            let nodes = render_snapshot(&view, &plugins, 340.);
+            assert_eq!(nodes.iter().any(|n| n.name.as_deref() == Some("#1")), cards);
+            assert!(nodes.iter().any(|n| n.name.as_deref() == Some("Example")));
         }
     }
 

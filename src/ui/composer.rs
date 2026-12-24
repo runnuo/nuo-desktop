@@ -323,6 +323,7 @@ pub fn build(
                 .items_center()
                 .show(|f| {
                     if f.icon_action("composer_attach", icons.attach)
+                        .style(Style::new().with_font_size(17.0))
                         .tooltip("Insert a file path mention")
                         .subtle()
                         .size(28.0, metric::ROW)
@@ -344,6 +345,7 @@ pub fn build(
                     let short_model = abbreviated(&model_label, if compact { 12 } else { 26 });
                     if f.action(&short_model)
                         .id("composer_model")
+                        .icon(icons.model)
                         .subtle()
                         .height(metric::ROW)
                         .tooltip(&format!("{model_label} (Ctrl+M)"))
@@ -384,6 +386,7 @@ pub fn build(
 
                     if state.session.is_streaming {
                         if f.icon_action("composer_stop", icons.stop)
+                            .style(Style::new().with_corner_radius(15.0).with_font_size(17.0))
                             .tooltip("Stop the current turn")
                             .subtle()
                             .size(28.0, metric::ROW)
@@ -393,6 +396,7 @@ pub fn build(
                             actions.push(UserAction::InterruptRound);
                         }
                         if f.icon_action("composer_queue", icons.send)
+                            .style(Style::new().with_corner_radius(15.0).with_font_size(17.0))
                             .disabled(state.composer_buf.as_str().trim().is_empty())
                             .tooltip("Queue follow-up (Enter)")
                             .primary()
@@ -404,6 +408,7 @@ pub fn build(
                         }
                     } else if f
                         .icon_action("composer_send", icons.send)
+                        .style(Style::new().with_corner_radius(15.0).with_font_size(17.0))
                         .disabled(state.composer_buf.as_str().trim().is_empty())
                         .tooltip("Send (Enter)")
                         .primary()

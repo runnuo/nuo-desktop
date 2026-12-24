@@ -62,7 +62,7 @@ impl BackendManager {
         match mode {
             StartupMode::Local => {
                 let store = DesktopThreadStore::open_default();
-                let orch = LocalOrchestrator::start(store, event_tx, on_wake);
+                let orch = LocalOrchestrator::start(store, event_tx, on_wake).await;
                 let endpoint = orch.endpoint_label();
                 self.local = Some(orch);
                 self.active_kind = Some(ActiveBackendKind::Local);
@@ -229,7 +229,7 @@ impl BackendManager {
         req_tx
             .try_send(Command::Subscribe {
                 target: ThreadTarget::New { options },
-                project: Some(PathBuf::from(project)),
+                project: (!project.trim().is_empty()).then(|| PathBuf::from(project)),
             })
             .map_err(|e| format!("Wire queue: {e}"))
     }
@@ -249,6 +249,19 @@ impl BackendManager {
                 },
                 project: None,
             })
+            .map_err(|e| format!("Wire queue: {e}"))
+    }
+
+    /// Detach the active Wire subscription without ending the server thread.
+    pub async fn unsubscribe_thread(&mut self) -> Result<(), String> {
+        if self.local.is_some() {
+            return Ok(());
+        }
+        let Some(req_tx) = self.req_tx.as_ref() else {
+            return Ok(());
+        };
+        req_tx
+            .try_send(Command::Unsubscribe)
             .map_err(|e| format!("Wire queue: {e}"))
     }
 
@@ -398,18 +411,18 @@ impl BackendManager {
     }
 
     /// Toggle a model favorite in the provider picker.
-    pub fn toggle_favorite(&mut self, model: String) -> Result<(), String> {
+    pub async fn toggle_favorite(&mut self, model: String) -> Result<(), String> {
         if let Some(local) = self.local.as_mut() {
-            local.toggle_favorite(model);
+            local.toggle_favorite(model).await;
             return Ok(());
         }
         self.send_request(None, AgentRequest::ToggleFavorite { id: model })
     }
 
     /// Ask a Wire server to refresh provider model catalogs.
-    pub fn refresh_provider_models(&mut self) -> Result<(), String> {
+    pub async fn refresh_provider_models(&mut self) -> Result<(), String> {
         if let Some(local) = self.local.as_ref() {
-            local.refresh_provider_picker();
+            local.refresh_provider_picker().await;
             return Ok(());
         }
         self.send_request(None, AgentRequest::RefreshProviderModels)
@@ -418,7 +431,7 @@ impl BackendManager {
     /// Rename a thread (local store or Wire `RenameThread`).
     pub async fn rename_thread(&mut self, id: String, title: Option<String>) -> Result<(), String> {
         if let Some(local) = self.local.as_ref() {
-            return local.rename_thread(id, title);
+            return local.rename_thread(id, title).await;
         }
         self.send_request(Some(id.clone()), AgentRequest::RenameThread { id, title })
     }
@@ -567,55 +580,56 @@ fn project_thread_item(row: MonitoredThread) -> ThreadItem {
     }
 }
 
-pub(crate) fn send_and_wake(tx: &bridge::UiSender, event: UiEvent, on_wake: &WakeFn) {
-    tx.send(event, on_wake);
+pub(crate) async fn send_and_wake(tx: &bridge::UiSender, event: UiEvent, on_wake: &WakeFn) {
+    tx.send(event, on_wake).await;
 }
 
-fn forward_monitor_event(tx: &bridge::UiSender, event: MonitorEvent, on_wake: &WakeFn) {
+async fn forward_monitor_event(tx: &bridge::UiSender, event: MonitorEvent, on_wake: &WakeFn) {
     match event {
         MonitorEvent::Snapshot(snap) => {
             let items = snap.threads.into_iter().map(project_thread_item).collect();
-            send_and_wake(tx, UiEvent::ThreadsLoaded(items), on_wake);
+            send_and_wake(tx, UiEvent::ThreadsLoaded(items), on_wake).await;
         }
         MonitorEvent::ThreadAdded(row) | MonitorEvent::ThreadUpdated(row) => {
             send_and_wake(
                 tx,
                 UiEvent::ThreadUpserted(project_thread_item(row)),
                 on_wake,
-            );
+            )
+            .await;
         }
         MonitorEvent::ThreadRemoved { thread_id } => {
-            send_and_wake(tx, UiEvent::ThreadRemoved(thread_id), on_wake);
+            send_and_wake(tx, UiEvent::ThreadRemoved(thread_id), on_wake).await;
         }
         _ => {}
     }
 }
 
-pub(crate) fn forward_agent_response(
+pub(crate) async fn forward_agent_response(
     tx: &bridge::UiSender,
     response: AgentResponse,
     on_wake: &WakeFn,
 ) {
     match response {
         AgentResponse::ThreadSubscribed { thread_id, .. } => {
-            send_and_wake(tx, UiEvent::ThreadSubscribed { thread_id }, on_wake);
+            send_and_wake(tx, UiEvent::ThreadSubscribed { thread_id }, on_wake).await;
         }
         AgentResponse::ThreadSnapshot(snapshot) => {
-            send_and_wake(tx, UiEvent::ThreadSnapshotLoaded(snapshot), on_wake);
+            send_and_wake(tx, UiEvent::ThreadSnapshotLoaded(snapshot), on_wake).await;
         }
         AgentResponse::ProviderPicker(picker) => {
-            send_and_wake(tx, UiEvent::ProviderPickerLoaded(picker), on_wake);
+            send_and_wake(tx, UiEvent::ProviderPickerLoaded(picker), on_wake).await;
         }
         AgentResponse::ProviderSwitched {
             provider, model, ..
         } => {
-            send_and_wake(tx, UiEvent::ProviderSwitched { provider, model }, on_wake);
+            send_and_wake(tx, UiEvent::ProviderSwitched { provider, model }, on_wake).await;
         }
         AgentResponse::ConversationCleared { thread_id, .. } => {
-            send_and_wake(tx, UiEvent::ConversationCleared { thread_id }, on_wake);
+            send_and_wake(tx, UiEvent::ConversationCleared { thread_id }, on_wake).await;
         }
         AgentResponse::ThreadDeleted { thread_id, .. } => {
-            send_and_wake(tx, UiEvent::ThreadRemoved(thread_id), on_wake);
+            send_and_wake(tx, UiEvent::ThreadRemoved(thread_id), on_wake).await;
         }
         AgentResponse::Round { thread_id, scope } => {
             let event = Box::new(scope.into_event());
@@ -623,7 +637,8 @@ pub(crate) fn forward_agent_response(
                 tx,
                 UiEvent::RoundEventReceived { thread_id, event },
                 on_wake,
-            );
+            )
+            .await;
         }
         AgentResponse::StateDelta(delta) => {
             send_and_wake(
@@ -633,7 +648,8 @@ pub(crate) fn forward_agent_response(
                     delta: Box::new(delta),
                 },
                 on_wake,
-            );
+            )
+            .await;
         }
         AgentResponse::ComposerCompletions {
             text,
@@ -649,24 +665,30 @@ pub(crate) fn forward_agent_response(
                     items,
                 },
                 on_wake,
-            );
+            )
+            .await;
         }
         AgentResponse::CopyToClipboard { text } => {
             let tx_clone = tx.clone();
             let wake_clone = Arc::clone(on_wake);
             tokio::spawn(async move {
                 match nuo_host::clipboard::PlatformClipboard::copy_text(&text).await {
-                    Ok(_) => send_and_wake(
-                        &tx_clone,
-                        UiEvent::ClipboardCopied("Copied to clipboard".to_string()),
-                        &wake_clone,
-                    ),
-                    Err(err) => send_and_wake(&tx_clone, UiEvent::BackendError(err), &wake_clone),
+                    Ok(_) => {
+                        send_and_wake(
+                            &tx_clone,
+                            UiEvent::ClipboardCopied("Copied to clipboard".to_string()),
+                            &wake_clone,
+                        )
+                        .await
+                    }
+                    Err(err) => {
+                        send_and_wake(&tx_clone, UiEvent::BackendError(err), &wake_clone).await
+                    }
                 }
             });
         }
         AgentResponse::Error(err) => {
-            send_and_wake(tx, UiEvent::BackendError(err), on_wake);
+            send_and_wake(tx, UiEvent::BackendError(err), on_wake).await;
         }
         _ => {}
     }

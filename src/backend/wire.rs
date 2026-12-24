@@ -22,6 +22,7 @@ pub(super) enum Command {
         target: ThreadTarget,
         project: Option<PathBuf>,
     },
+    Unsubscribe,
     Control {
         request: ControlRequest,
         reply_tx: Reply,
@@ -135,13 +136,16 @@ impl Socket {
         events: Option<bridge::UiSender>,
         wake: WakeFn,
     ) {
-        let notify = |message: String| {
+        // Every UI delivery awaits capacity (`[INV-FLOW-01]`): a UI that is
+        // behind parks this pump, which stops reading the socket, which is the
+        // whole flow-control story. It never ends the link.
+        let notify = async |message: String| {
             if let Some(tx) = &events {
-                send_and_wake(tx, UiEvent::BackendError(message), &wake)
+                send_and_wake(tx, UiEvent::BackendError(message), &wake).await
             }
         };
         if let (Some(tx), Some(snapshot)) = (&events, hello.monitor) {
-            forward_monitor_event(tx, MonitorEvent::Snapshot(snapshot), &wake)
+            forward_monitor_event(tx, MonitorEvent::Snapshot(snapshot), &wake).await
         }
         let mut pending = HashMap::<u64, Reply>::new();
         let mut generations = Generations::default();
@@ -152,9 +156,6 @@ impl Socket {
         let mut id = 0u64;
         let mut phase = hello.phase;
         let reason = loop {
-            if events.as_ref().is_some_and(bridge::UiSender::stalled) {
-                break Some("desktop event queue unavailable".into());
-            }
             let incoming = tokio::select! {
                 _ = tokio::time::sleep_until(deadline), if subscribing.is_some() => break Some("thread subscription timed out".into()),
                 command = commands.recv(), if subscribing.is_none() => Outbound(command),
@@ -169,7 +170,7 @@ impl Socket {
                         Command::Request { thread_id, request } => {
                             let Some(thread_id) = thread_id.or_else(|| generations.sole_thread())
                             else {
-                                notify("Select a thread before sending a request".into());
+                                notify("Select a thread before sending a request".into()).await;
                                 continue;
                             };
                             Wire::Request { thread_id, request }
@@ -188,6 +189,13 @@ impl Socket {
                                 target,
                                 project,
                             }
+                        }
+                        Command::Unsubscribe => {
+                            let Some(thread_id) = generations.sole_thread() else {
+                                continue;
+                            };
+                            generations.retire(&thread_id);
+                            Wire::Unsubscribe { thread_id }
                         }
                         Command::Control { request, reply_tx } => {
                             pending.retain(|_, tx| !tx.is_closed());
@@ -210,7 +218,7 @@ impl Socket {
             let wire = match incoming {
                 Ok(WireFrame::Wire(w)) => w,
                 Ok(WireFrame::Undecodable { envelope, .. }) => {
-                    notify(format!("Unknown server frame {envelope:?}"));
+                    notify(format!("Unknown server frame {envelope:?}")).await;
                     continue;
                 }
                 Err(err) => break Some(err),
@@ -248,7 +256,7 @@ impl Socket {
                     if let Some(tx) = request_id.and_then(|id| pending.remove(&id)) {
                         let _ = tx.send(Err(error));
                     } else {
-                        notify(error)
+                        notify(error).await
                     }
                 }
                 Wire::Monitor { event } => {
@@ -256,7 +264,7 @@ impl Socket {
                         phase = next.clone()
                     }
                     if let Some(tx) = &events {
-                        forward_monitor_event(tx, event, &wake)
+                        forward_monitor_event(tx, event, &wake).await
                     }
                 }
                 Wire::Subscribed {
@@ -274,6 +282,7 @@ impl Socket {
                             AgentResponse::ThreadSubscribed { thread_id, phase },
                             &wake,
                         )
+                        .await
                     }
                 }
                 Wire::Response {
@@ -289,16 +298,16 @@ impl Socket {
                         && let nuo_protocol::ThreadPhase::Failed { message, .. } = &update.phase
                     {
                         generations.retire(&thread_id);
-                        notify(message.clone());
+                        notify(message.clone()).await;
                         continue;
                     }
                     if let Some(tx) = &events {
-                        forward_agent_response(tx, response, &wake)
+                        forward_agent_response(tx, response, &wake).await
                     }
                 }
                 Wire::Pick { request_id, .. } if subscribing == Some(request_id) => {
                     subscribing = None;
-                    notify("Select an explicit thread".into());
+                    notify("Select an explicit thread".into()).await;
                 }
                 _ => {}
             }
@@ -316,10 +325,10 @@ impl Socket {
                 .unwrap_or_else(|| "connection closed".into())));
         }
         if let Some(tx) = &events {
-            send_and_wake(tx, UiEvent::Disconnected, &wake)
+            send_and_wake(tx, UiEvent::Disconnected, &wake).await
         }
         if let Some(err) = reason {
-            notify(format!("Wire link closed: {err}"))
+            notify(format!("Wire link closed: {err}")).await
         }
         if let Self::Ws(ws) = &mut self {
             let _ = timeout(

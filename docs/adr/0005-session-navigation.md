@@ -26,7 +26,7 @@ scope: [nuo-desktop]
 
 ## Verification
 
-Run the checks in [testing](../dev/testing.md) and the [private Wire fixture](../../README.md#wire-integration-test). Use a disposable sandbox for visual checks. The following captures use synthetic history.
+Run the checks in [local verification](../dev/local-verification.md) and the [private Wire fixture](../../README.md#wire-integration-test). Use a disposable sandbox for visual checks. The following captures use synthetic history.
 
 [Workspace](../dev/screenshots/workspace.png) · [Empty session](../dev/screenshots/new-session.png) · [Conversation](../dev/screenshots/session.png) · [Light theme at 125%](../dev/screenshots/compact.png)
 

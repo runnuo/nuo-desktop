@@ -1597,7 +1597,7 @@ mod tests {
                 primary_arg: Some("path".into()),
                 default_expanded: false,
                 show_arguments: false,
-                has_inline_body: true,
+                ..Default::default()
             },
         );
         let card = ToolCard {

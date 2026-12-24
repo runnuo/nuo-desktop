@@ -7,39 +7,28 @@ use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::backend::{BackendManager, WakeFn};
+use crate::backend::{BackendManager, WakeFn, send_and_wake as emit};
 use crate::state::{BackendCmd, UiEvent};
 
-/// Producers include synchronous engine callbacks. Report overload outside
-/// the queue so a stalled UI always sees the failure on its next drain.
+/// The Tokio -> main-thread event queue.
+///
+/// Lossless and backpressured (`[INV-FLOW-01]`): a full queue parks the
+/// producer until the UI drains a slot. A slow UI is a delay, never a dropped
+/// event and never a fault reported to the user. Only a closed receiver — the
+/// window is gone — ends a send.
 #[derive(Clone)]
 pub struct UiSender {
     tx: mpsc::Sender<UiEvent>,
-    overflow: Arc<AtomicBool>,
 }
 impl UiSender {
     pub(super) fn channel(capacity: usize) -> (Self, mpsc::Receiver<UiEvent>) {
         let (tx, rx) = mpsc::channel(capacity);
-        (
-            Self {
-                tx,
-                overflow: Arc::new(AtomicBool::new(false)),
-            },
-            rx,
-        )
+        (Self { tx }, rx)
     }
-    pub(super) fn send(&self, event: UiEvent, wake: &WakeFn) {
-        match self.tx.try_send(event) {
-            Ok(()) => wake(),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.overflow.store(true, Ordering::Release);
-                wake();
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
+    pub(super) async fn send(&self, event: UiEvent, wake: &WakeFn) {
+        if self.tx.send(event).await.is_ok() {
+            wake();
         }
-    }
-    pub(super) fn stalled(&self) -> bool {
-        self.tx.is_closed() || self.overflow.load(Ordering::Acquire)
     }
 }
 
@@ -47,7 +36,6 @@ impl UiSender {
 pub struct BackendBridge {
     cmd_tx: mpsc::UnboundedSender<BackendCmd>,
     event_rx: mpsc::Receiver<UiEvent>,
-    overflow: Arc<AtomicBool>,
     wake_pending: Arc<AtomicBool>,
     shutdown_ack: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     _runtime: Runtime,
@@ -64,7 +52,6 @@ impl BackendBridge {
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCmd>();
         let (event_tx, event_rx) = UiSender::channel(1024);
-        let overflow = Arc::clone(&event_tx.overflow);
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let wake_pending = Arc::new(AtomicBool::new(false));
         let wake_flag = Arc::clone(&wake_pending);
@@ -87,100 +74,127 @@ impl BackendBridge {
                                 label: format!("Connecting ({mode:?})"),
                             },
                             &on_wake,
-                        );
+                        )
+                        .await;
                         match manager
                             .connect(mode, Some(event_tx.clone()), Arc::clone(&on_wake))
                             .await
                         {
-                            Ok(info) => emit(
-                                &event_tx,
-                                UiEvent::Connected {
-                                    kind: info.kind,
-                                    endpoint: info.endpoint,
-                                },
-                                &on_wake,
-                            ),
-                            Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake),
+                            Ok(info) => {
+                                emit(
+                                    &event_tx,
+                                    UiEvent::Connected {
+                                        kind: info.kind,
+                                        endpoint: info.endpoint,
+                                    },
+                                    &on_wake,
+                                )
+                                .await
+                            }
+                            Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake).await,
                         }
                     }
                     BackendCmd::RefreshPlugins => match manager.query_plugin_inventory().await {
                         Ok(entries) => {
-                            emit(&event_tx, UiEvent::PluginInventoryLoaded(entries), &on_wake);
+                            emit(&event_tx, UiEvent::PluginInventoryLoaded(entries), &on_wake)
+                                .await;
                         }
-                        Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake),
+                        Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake).await,
                     },
                     BackendCmd::ApprovePlugin { kind, id } => {
                         match manager.approve_plugin(kind, id).await {
-                            Ok((summary, plugins)) => emit(
-                                &event_tx,
-                                UiEvent::PluginActionCompleted { summary, plugins },
-                                &on_wake,
-                            ),
-                            Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake),
+                            Ok((summary, plugins)) => {
+                                emit(
+                                    &event_tx,
+                                    UiEvent::PluginActionCompleted { summary, plugins },
+                                    &on_wake,
+                                )
+                                .await
+                            }
+                            Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake).await,
                         }
                     }
                     BackendCmd::RevokePlugin { kind, id } => {
                         match manager.revoke_plugin(kind, id).await {
-                            Ok((summary, plugins)) => emit(
-                                &event_tx,
-                                UiEvent::PluginActionCompleted { summary, plugins },
-                                &on_wake,
-                            ),
-                            Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake),
+                            Ok((summary, plugins)) => {
+                                emit(
+                                    &event_tx,
+                                    UiEvent::PluginActionCompleted { summary, plugins },
+                                    &on_wake,
+                                )
+                                .await
+                            }
+                            Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake).await,
                         }
                     }
                     BackendCmd::ReloadPlugins(kind) => match manager.reload_plugins(kind).await {
-                        Ok((summary, plugins)) => emit(
-                            &event_tx,
-                            UiEvent::PluginActionCompleted { summary, plugins },
-                            &on_wake,
-                        ),
-                        Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake),
-                    },
-                    BackendCmd::InstallPlugin { source } => {
-                        match manager.install_plugin(source).await {
-                            Ok((summary, plugins)) => emit(
+                        Ok((summary, plugins)) => {
+                            emit(
                                 &event_tx,
                                 UiEvent::PluginActionCompleted { summary, plugins },
                                 &on_wake,
-                            ),
-                            Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake),
+                            )
+                            .await
+                        }
+                        Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake).await,
+                    },
+                    BackendCmd::InstallPlugin { source } => {
+                        match manager.install_plugin(source).await {
+                            Ok((summary, plugins)) => {
+                                emit(
+                                    &event_tx,
+                                    UiEvent::PluginActionCompleted { summary, plugins },
+                                    &on_wake,
+                                )
+                                .await
+                            }
+                            Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake).await,
                         }
                     }
                     BackendCmd::UninstallPlugin { kind, id } => {
                         match manager.uninstall_plugin(kind, id).await {
-                            Ok((summary, plugins)) => emit(
-                                &event_tx,
-                                UiEvent::PluginActionCompleted { summary, plugins },
-                                &on_wake,
-                            ),
-                            Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake),
+                            Ok((summary, plugins)) => {
+                                emit(
+                                    &event_tx,
+                                    UiEvent::PluginActionCompleted { summary, plugins },
+                                    &on_wake,
+                                )
+                                .await
+                            }
+                            Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake).await,
                         }
                     }
                     BackendCmd::SaveConfig(cfg) => {
                         if let Err(err) = cfg.save() {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::RefreshThreads => match manager.list_threads().await {
-                        Ok(threads) => emit(&event_tx, UiEvent::ThreadsLoaded(threads), &on_wake),
-                        Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake),
+                        Ok(threads) => {
+                            emit(&event_tx, UiEvent::ThreadsLoaded(threads), &on_wake).await
+                        }
+                        Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake).await,
                     },
                     BackendCmd::CreateThread { project, role } => {
                         if let Err(err) = manager.create_thread(project, role).await {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::SelectThread(thread_id) => {
                         if let Err(err) = manager.select_thread(thread_id).await {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
+                        }
+                    }
+                    BackendCmd::UnsubscribeThread => {
+                        if let Err(err) = manager.unsubscribe_thread().await {
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::DeleteThread(thread_id) => {
                         if let Err(err) = manager.delete_thread(thread_id.clone()).await {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         } else {
-                            emit(&event_tx, UiEvent::ThreadRemoved(thread_id), &on_wake);
+                            emit(&event_tx, UiEvent::ThreadRemoved(thread_id), &on_wake).await;
                         }
                     }
                     BackendCmd::SendPrompt { thread_id, text } => {
@@ -196,8 +210,9 @@ impl BackendBridge {
                                     }),
                                 },
                                 &on_wake,
-                            );
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            )
+                            .await;
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::SwitchModel {
@@ -206,17 +221,17 @@ impl BackendBridge {
                         model,
                     } => {
                         if let Err(err) = manager.switch_model(thread_id, provider, model) {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::FollowUp { thread_id, text } => {
                         if let Err(err) = manager.follow_up(thread_id, text) {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::QueueSnapshot { thread_id } => {
                         if let Err(err) = manager.queue_snapshot(thread_id) {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::RemoveQueued {
@@ -224,22 +239,22 @@ impl BackendBridge {
                         input_id,
                     } => {
                         if let Err(err) = manager.remove_queued(thread_id, input_id) {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::ClearQueue { thread_id } => {
                         if let Err(err) = manager.clear_queue(thread_id) {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::SetQueuePaused { thread_id, paused } => {
                         if let Err(err) = manager.set_queue_paused(thread_id, paused) {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::SlashCommand { thread_id, text } => {
                         if let Err(err) = manager.slash_command(thread_id, text) {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::CompleteComposer {
@@ -251,41 +266,49 @@ impl BackendBridge {
                         if let Err(err) =
                             manager.complete_composer(thread_id, request_id, text, cursor)
                         {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::ToggleFavorite { model } => {
-                        if let Err(err) = manager.toggle_favorite(model) {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                        if let Err(err) = manager.toggle_favorite(model).await {
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::RefreshProviderModels => {
-                        if let Err(err) = manager.refresh_provider_models() {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                        if let Err(err) = manager.refresh_provider_models().await {
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::RenameThread { id, title } => {
                         if let Err(err) = manager.rename_thread(id, title).await {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::ExportTranscript { path, content } => {
                         match std::fs::write(&path, content.as_bytes()) {
-                            Ok(()) => emit(
-                                &event_tx,
-                                UiEvent::StatusUpdated(format!("Exported transcript to {path}")),
-                                &on_wake,
-                            ),
-                            Err(err) => emit(
-                                &event_tx,
-                                UiEvent::BackendError(format!("failed to write {path}: {err}")),
-                                &on_wake,
-                            ),
+                            Ok(()) => {
+                                emit(
+                                    &event_tx,
+                                    UiEvent::StatusUpdated(format!(
+                                        "Exported transcript to {path}"
+                                    )),
+                                    &on_wake,
+                                )
+                                .await
+                            }
+                            Err(err) => {
+                                emit(
+                                    &event_tx,
+                                    UiEvent::BackendError(format!("failed to write {path}: {err}")),
+                                    &on_wake,
+                                )
+                                .await
+                            }
                         }
                     }
                     BackendCmd::Interrupt { thread_id } => {
                         if let Err(err) = manager.interrupt_round(thread_id).await {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::ResolvePermission {
@@ -296,7 +319,7 @@ impl BackendBridge {
                         if let Err(err) =
                             manager.resolve_permission(thread_id, request_id, decision)
                         {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::AnswerQuestion {
@@ -305,7 +328,7 @@ impl BackendBridge {
                         answers,
                     } => {
                         if let Err(err) = manager.answer_question(thread_id, request_id, answers) {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::ReplyStdin {
@@ -314,22 +337,25 @@ impl BackendBridge {
                         text,
                     } => {
                         if let Err(err) = manager.reply_stdin(thread_id, request_id, text) {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake);
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
                     BackendCmd::CopyToClipboard(text) => {
                         match nuo_host::clipboard::PlatformClipboard::copy_text(&text).await {
-                            Ok(_) => emit(
-                                &event_tx,
-                                UiEvent::ClipboardCopied("Copied to clipboard".to_string()),
-                                &on_wake,
-                            ),
-                            Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake),
+                            Ok(_) => {
+                                emit(
+                                    &event_tx,
+                                    UiEvent::ClipboardCopied("Copied to clipboard".to_string()),
+                                    &on_wake,
+                                )
+                                .await
+                            }
+                            Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake).await,
                         }
                     }
                     BackendCmd::Disconnect => {
                         manager.disconnect().await;
-                        emit(&event_tx, UiEvent::Disconnected, &on_wake);
+                        emit(&event_tx, UiEvent::Disconnected, &on_wake).await;
                     }
                     BackendCmd::Shutdown => {
                         manager.disconnect().await;
@@ -343,7 +369,6 @@ impl BackendBridge {
         Ok(Self {
             cmd_tx,
             event_rx,
-            overflow,
             wake_pending,
             shutdown_ack: Arc::new(Mutex::new(Some(done_rx))),
             _runtime: runtime,
@@ -362,11 +387,6 @@ impl BackendBridge {
         let mut out = Vec::new();
         while let Ok(ev) = self.event_rx.try_recv() {
             out.push(ev);
-        }
-        if self.overflow.swap(false, Ordering::AcqRel) {
-            out.push(UiEvent::BackendError(
-                "Desktop event queue full. Reconnect to refresh the session.".into(),
-            ));
         }
         out
     }
@@ -403,4 +423,49 @@ impl ShutdownHandle {
     }
 }
 
-use super::send_and_wake as emit;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::UiEvent;
+
+    /// `[INV-FLOW-01]`/`[INV-FLOW-02]`: a full queue parks the producer instead
+    /// of dropping the frame or declaring a fault, and draining resumes it with
+    /// every event intact and in order.
+    #[tokio::test]
+    async fn a_full_queue_parks_the_producer_instead_of_dropping_or_failing() {
+        let (tx, mut rx) = UiSender::channel(1);
+        let noop_wake: WakeFn = Arc::new(|| {});
+
+        let producer = {
+            let tx = tx.clone();
+            let wake = Arc::clone(&noop_wake);
+            tokio::spawn(async move {
+                for i in 0..3 {
+                    tx.send(UiEvent::StatusUpdated(format!("event {i}")), &wake)
+                        .await;
+                }
+            })
+        };
+
+        // Let the producer fill the single slot and park on the second send.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !producer.is_finished(),
+            "a producer must wait for capacity, never resolve the send as lost"
+        );
+
+        for i in 0..3 {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+                .await
+                .expect("a parked send resumes once a slot frees")
+                .expect("the queue stays open until the receiver drops");
+            match event {
+                UiEvent::StatusUpdated(text) => assert_eq!(text, format!("event {i}")),
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        producer
+            .await
+            .expect("the producer finishes after the drain");
+    }
+}

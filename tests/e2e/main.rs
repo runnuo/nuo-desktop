@@ -20,5 +20,5 @@ fn another_instance_in_the_same_sandbox_is_refused_before_ui_startup() {
         stderr.contains("nuo-desktop is already running"),
         "{stderr}"
     );
-    assert!(!home.path().join("config/desktop.json").exists());
+    assert!(!home.path().join("config/nuo-desktop/desktop.json").exists());
 }

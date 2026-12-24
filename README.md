@@ -2,17 +2,23 @@
 
 Native GPU-accelerated desktop workbench for **Nuo**, built on [`nuo-lib`](../nuo-lib) and [`optics`](../../optics).
 
-[Testing and local verification](docs/dev/testing.md)
+[Local verification](docs/dev/local-verification.md)
 
-[Workspace](docs/dev/screenshots/workspace.png) · [Empty session](docs/dev/screenshots/new-session.png) · [Conversation](docs/dev/screenshots/session.png) · [Compact layout](docs/dev/screenshots/compact.png)
+[Icon set](docs/dev/screenshots/icons.png) · [First launch](docs/dev/screenshots/welcome.png) · [Workspace](docs/dev/screenshots/workspace.png) · [Empty session](docs/dev/screenshots/new-session.png) · [Conversation](docs/dev/screenshots/session.png) · [Compact layout](docs/dev/screenshots/compact.png)
 
 ## Working with sessions
 
-Choose a workspace and start a session, or resume a recent one. Starter prompts fill an empty editor for review. Ctrl+K searches commands and session titles by project. A dot marks inactive tabs with drafts. Drafts stay in memory when you close and reopen a tab. Disconnecting, switching backends or exiting clears them.
+Click the workspace row to choose a folder and start a session, or resume a recent one. Starter prompts fill an empty editor for review. Ctrl+K searches commands and session titles by project. A dot marks inactive tabs with drafts. Drafts stay in memory when you close and reopen a tab. Disconnecting, switching backends or exiting clears them.
 
 Use Ctrl+B and Ctrl+Alt+B to switch panels on a narrow screen. Widen the window to restore both panels. See [ADR-0005](docs/adr/0005-session-navigation.md) for design decisions and verification.
 
+## Interface
+
+The [32 vector icons](src/ui/icons.rs) share a 24-unit grid and inherit control colors. The title bar picks up navigation actions when the sidebar is hidden. With one tab, use the close icon in the session header or Ctrl+W. With multiple tabs, close and reorder them in the title bar. Theme cycling sits beside Settings in the sidebar footer.
+
 ## Desktop plugins
+
+Settings → Plugins shows optional tool recommendations for this Desktop installation. Run `nuo-desktop extension install /path/to/web-desktop.json` to select native link cards for compatible Web search results. Use `nuo-desktop extension list` to inspect bindings and `nuo-desktop extension uninstall web-desktop` to remove the example. Restart Desktop after changes. For an isolated installation, put `--sandbox-dir DIR` before `extension`.
 
 Desktop plugins select native widgets and local interaction behavior for any tool producing a compatible view. Settings → Plugins shows active Desktop IDs and errors separately from the server inventory. The Server plugins dialog manages tools, roles and providers on the connected backend.
 
@@ -50,7 +56,7 @@ Desktop reads only regular `.json` files up to 64 KiB in filename order. Symlink
 
 Aligned with OpenCode Desktop's core workbench model, implemented entirely with `optics` primitives:
 
-- **Shell**: compact 40px titlebar, draggable/closable/reopenable session tabs (`TabStrip`), collapsible resizable `bg-deep` sidebar and inspector (`split_handle`), system/toasts notifications.
+- **Shell**: 48px titlebar, draggable/closable/reopenable session tabs (`TabStrip`), collapsible resizable `bg-deep` sidebar and inspector (`split_handle`), system/toasts notifications.
 - **Sidebar**: workspace picker, session filter, pinned sessions, collapsible project groups, status labels and confirmed deletion.
 - **Conversation timeline**: centered 696pt session column, right-aligned user bubbles, flat assistant prose, streaming Markdown (headings, lists, task lists, blockquotes, tables, rules, inline emphasis/code/links, syntax-colored code blocks with copy), compact thought/tool rows with declarative `UiView` rendering, command-ledger rows, and in-session find with match highlighting.
 - **Composer**: unified rounded editor card with inside toolbar, floating slash/mention suggestions anchored above the card, server `CommandCatalog` and built-in commands, wire `CompleteComposer` round trips, file mention insertion, model selection and next-session roles on Wire, Stop/Send/Queue controls, task pill, and follow-up queue with pause/resume/remove/clear.
@@ -72,8 +78,10 @@ cargo test
 
 # Launch desktop app (Local in-process mode by default)
 cargo run
-# Or build the release binary through the local helper
-./scripts/dev/build-run.sh
+# Or build and install into ${PREFIX:-$HOME/.local}/bin/nuo-desktop
+./scripts/dev/build-and-install.sh            # dev_fast profile (default)
+./scripts/dev/build-and-install.sh --release  # shipping profile
+./scripts/dev/uninstall.sh
 
 # Explicit modes
 cargo run -- --embedded

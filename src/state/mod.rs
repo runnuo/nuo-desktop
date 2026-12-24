@@ -376,6 +376,7 @@ pub enum BackendCmd {
         role: Option<String>,
     },
     SelectThread(String),
+    UnsubscribeThread,
     DeleteThread(String),
     RenameThread {
         id: String,

@@ -50,7 +50,7 @@ pub struct LocalOrchestrator {
 impl LocalOrchestrator {
     /// Start the local monolithic orchestrator backed by `nuo-desktop`'s own
     /// XDG thread store and emit the initial thread list to `ui_tx`.
-    pub fn start(
+    pub async fn start(
         store: DesktopThreadStore,
         ui_tx: Option<super::bridge::UiSender>,
         on_wake: WakeFn,
@@ -64,14 +64,14 @@ impl LocalOrchestrator {
             let wake = Arc::clone(&on_wake);
             tokio::spawn(async move {
                 while let Some(resp) = resp_rx.recv().await {
-                    forward_agent_response(&tx, resp, &wake);
+                    forward_agent_response(&tx, resp, &wake).await;
                 }
             })
         });
 
         let threads = store.list();
         if let Some(tx) = ui_tx.as_ref() {
-            send_and_wake(tx, UiEvent::ThreadsLoaded(threads), &on_wake);
+            send_and_wake(tx, UiEvent::ThreadsLoaded(threads), &on_wake).await;
         }
 
         Self {
@@ -97,10 +97,10 @@ impl LocalOrchestrator {
         }
     }
 
-    pub fn refresh_threads(&self) {
+    pub async fn refresh_threads(&self) {
         let threads = self.store.list();
         if let Some(tx) = self.ui_tx.as_ref() {
-            send_and_wake(tx, UiEvent::ThreadsLoaded(threads), &self.on_wake);
+            send_and_wake(tx, UiEvent::ThreadsLoaded(threads), &self.on_wake).await;
         }
     }
 
@@ -113,7 +113,7 @@ impl LocalOrchestrator {
         let session = Arc::new(self.store.create(ws, title)?);
         let thread_id = session.id().await;
         self.activate_session(thread_id, session).await;
-        self.refresh_threads();
+        self.refresh_threads().await;
         Ok(())
     }
 
@@ -161,18 +161,19 @@ impl LocalOrchestrator {
     }
 
     /// Re-emit the provider-picker snapshot to the UI.
-    pub fn refresh_provider_picker(&self) {
+    pub async fn refresh_provider_picker(&self) {
         if let Some(tx) = self.ui_tx.as_ref() {
             send_and_wake(
                 tx,
                 UiEvent::ProviderPickerLoaded(self.provider_picker.clone()),
                 &self.on_wake,
-            );
+            )
+            .await;
         }
     }
 
     /// Toggle the favorite flag on the local provider's model.
-    pub fn toggle_favorite(&mut self, model: String) {
+    pub async fn toggle_favorite(&mut self, model: String) {
         for row in &mut self.provider_picker.rows {
             for info in &mut row.model_info {
                 if info.model == model {
@@ -180,14 +181,14 @@ impl LocalOrchestrator {
                 }
             }
         }
-        self.refresh_provider_picker();
+        self.refresh_provider_picker().await;
     }
 
     /// Rename a local thread and publish the refreshed sidebar row.
-    pub fn rename_thread(&self, id: String, title: Option<String>) -> Result<(), String> {
+    pub async fn rename_thread(&self, id: String, title: Option<String>) -> Result<(), String> {
         let item = self.store.rename(&id, title)?;
         if let Some(tx) = self.ui_tx.as_ref() {
-            send_and_wake(tx, UiEvent::ThreadUpserted(item), &self.on_wake);
+            send_and_wake(tx, UiEvent::ThreadUpserted(item), &self.on_wake).await;
         }
         Ok(())
     }
@@ -289,19 +290,22 @@ impl LocalOrchestrator {
                 tx,
                 UiEvent::ProviderPickerLoaded(self.provider_picker.clone()),
                 &self.on_wake,
-            );
+            )
+            .await;
             send_and_wake(
                 tx,
                 UiEvent::ThreadSubscribed {
                     thread_id: thread_id.clone(),
                 },
                 &self.on_wake,
-            );
+            )
+            .await;
             send_and_wake(
                 tx,
                 UiEvent::ThreadSnapshotLoaded(Box::new(snapshot)),
                 &self.on_wake,
-            );
+            )
+            .await;
         }
     }
 }

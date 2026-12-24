@@ -8,7 +8,7 @@ use optics_ui::Input;
 
 use crate::state::AppState;
 
-pub const TITLEBAR_H: f32 = 40.0;
+pub const TITLEBAR_H: f32 = 48.0;
 pub use crate::state::settings::{INSPECTOR_MAX, INSPECTOR_MIN, SIDEBAR_MAX, SIDEBAR_MIN};
 pub const MAIN_MIN: f32 = 440.0;
 pub const CONTENT_MAX: f32 = 696.0;
@@ -93,6 +93,6 @@ pub mod metric {
     pub const ROW: f32 = 28.0;
     pub const TOOLBAR: f32 = 40.0;
     pub const HEADER: f32 = 44.0;
-    pub const RADIUS: f32 = 6.0;
-    pub const RADIUS_LG: f32 = 10.0;
+    pub const RADIUS: f32 = 8.0;
+    pub const RADIUS_LG: f32 = 14.0;
 }

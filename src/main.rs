@@ -24,10 +24,12 @@ use crate::state::{AppState, BackendCmd, ShellCommand, StartupMode, UserAction, 
 struct CliArgs {
     mode: StartupMode,
     sandbox_dir: Option<PathBuf>,
+    extension: Option<Vec<String>>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
     let mut args = std::env::args().skip(1);
+    let mut extension = None;
     let mut daemon = false;
     let mut connect_url: Option<String> = None;
     let mut token: Option<String> = None;
@@ -35,6 +37,10 @@ fn parse_args() -> Result<CliArgs, String> {
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "extension" => {
+                extension = Some(args.collect());
+                break;
+            }
             "--daemon" => daemon = true,
             // Explicit local/embedded mode aliases (Local is the default).
             "--embedded" | "--local" | "--auto" => {}
@@ -62,8 +68,9 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "nuo-desktop {}\n\nUsage:\n  nuo-desktop [--sandbox-dir <dir>] [--embedded | --daemon | --connect <url> [--token <token>]]",
-                    env!("CARGO_PKG_VERSION")
+                    "nuo-desktop {}\n\nUsage:\n  nuo-desktop [--sandbox-dir <dir>] [--embedded | --daemon | --connect <url> [--token <token>]]\n  nuo-desktop [--sandbox-dir <dir>] {}",
+                    env!("CARGO_PKG_VERSION"),
+                    nuo_host::extensions::USAGE
                 );
                 std::process::exit(0);
             }
@@ -79,7 +86,11 @@ fn parse_args() -> Result<CliArgs, String> {
         StartupMode::Local
     };
 
-    Ok(CliArgs { mode, sandbox_dir })
+    Ok(CliArgs {
+        mode,
+        sandbox_dir,
+        extension,
+    })
 }
 
 fn init_tracing() {
@@ -131,6 +142,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         crate::platform::paths::install_sandbox(dir);
     }
 
+    if let Some(args) = cli.extension {
+        return Ok(nuo_host::extensions::manage(
+            &platform::paths::get().config_dir.join("extensions"),
+            crate::platform::plugins::EXTENSION_HOST,
+            &args,
+        )?);
+    }
     // Enforce single desktop instance per desktop XDG directory.
     let _instance_lock = DesktopInstanceLock::acquire().map_err(std::io::Error::other)?;
     let saved_config = DesktopConfig::load().sanitized();

@@ -7,6 +7,13 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+/// Local extension API supported by this client.
+pub const EXTENSION_HOST: nuo_host::extensions::Host = nuo_host::extensions::Host {
+    name: "desktop",
+    api: 1,
+    renderer: "link_cards",
+};
+
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -75,6 +82,7 @@ struct Manifest {
 /// Slots are populated only by complete, conflict-free manifests.
 #[derive(Default)]
 pub struct DesktopPlugins {
+    pub extensions: nuo_host::extensions::Registry,
     renderers: Renderers,
     behavior: Behavior,
     pub active: Vec<String>,
@@ -95,7 +103,13 @@ impl DesktopPlugins {
     }
 
     pub fn load() -> Self {
-        Self::load_from(&super::paths::get().config_dir.join("plugins"))
+        let dir = super::paths::get().config_dir;
+        let mut plugins = Self::load_from(&dir.join("plugins"));
+        plugins.extensions = nuo_host::extensions::Registry::load(
+            &dir.join("extensions"),
+            crate::platform::plugins::EXTENSION_HOST,
+        );
+        plugins
     }
 
     fn load_from(dir: &Path) -> Self {
