@@ -1371,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-agent"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "fastrand",
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-agent-tools"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "inventory",
@@ -1407,7 +1407,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-authorization"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "nuo-protocol",
  "nuo-tool-sdk",
@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-context"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "nuo-host",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-desktop"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "futures",
@@ -1463,7 +1463,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-host"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "arboard",
  "base64",
@@ -1483,7 +1483,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-model-wire"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1504,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-protocol"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "base64",
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-skills"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "nuo-protocol",
@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-tool-execution"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "futures",
@@ -1553,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-tool-macros"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1563,7 +1563,7 @@ dependencies = [
 
 [[package]]
 name = "nuo-tool-sdk"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "inventory",
@@ -1580,14 +1580,14 @@ dependencies = [
 
 [[package]]
 name = "nuo-ui-view"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "nuo-workspace"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "nuo-protocol",
  "nuo-tool-sdk",
