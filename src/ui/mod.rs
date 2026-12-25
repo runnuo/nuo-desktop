@@ -246,6 +246,8 @@ mod tests {
                 reasoning: None,
                 reasoning_expanded: false,
                 tool_cards: Vec::new(),
+                speaker_id: None,
+                speaker_name: None,
             },
             ChatMessage {
                 role: ChatRole::Assistant,
@@ -261,6 +263,8 @@ mod tests {
                     output: "ok".to_string(),
                     ui_view: None,
                 }],
+                speaker_id: None,
+                speaker_name: None,
             },
         ];
         state
@@ -432,6 +436,8 @@ mod tests {
                 reasoning: None,
                 reasoning_expanded: false,
                 tool_cards: Vec::new(),
+                speaker_id: None,
+                speaker_name: None,
             },
             ChatMessage {
                 role: ChatRole::Assistant,
@@ -447,6 +453,8 @@ mod tests {
                     output: "ok".into(),
                     ui_view: None,
                 }],
+                speaker_id: None,
+                speaker_name: None,
             },
         ];
         state.inspector_open = true;
@@ -605,6 +613,8 @@ mod tests {
             reasoning: None,
             reasoning_expanded: false,
             tool_cards: Vec::new(),
+            speaker_id: None,
+            speaker_name: None,
         }];
         let input = Input::new((760.0, 600.0), 1.0 / 60.0);
         let _ = ui.frame(&input, |frame| build(&mut state, frame, &input));

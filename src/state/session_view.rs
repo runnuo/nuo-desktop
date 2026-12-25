@@ -408,6 +408,9 @@ pub struct ChatMessage {
     pub reasoning: Option<String>,
     pub reasoning_expanded: bool,
     pub tool_cards: Vec<ToolCard>,
+    /// Multi-agent room speaker attribution (ADR-0050). `None` for single-agent threads.
+    pub speaker_id: Option<String>,
+    pub speaker_name: Option<String>,
 }
 
 /// Active human-in-the-loop permission confirmation prompt.
@@ -618,6 +621,8 @@ pub struct SessionView {
     pub tool_display: std::collections::BTreeMap<String, ToolDisplaySpec>,
     pub agent_id: Option<String>,
     pub agent_name: Option<String>,
+    pub room: Option<nuo_protocol::RoomConfig>,
+    pub active_speaker: Option<(String, String)>,
     pub workspace_root: Option<std::path::PathBuf>,
     pub queue: Vec<QueuedMessage>,
     pub queue_paused: bool,
@@ -661,6 +666,16 @@ impl SessionView {
             })
     }
 
+    /// Header identity label: shows the multi-agent Room label when in a room,
+    /// otherwise falls back to [`Self::active_agent_label`].
+    #[must_use]
+    pub fn header_identity_label(&self) -> Option<String> {
+        if let Some(room) = &self.room {
+            return Some(room.header_label());
+        }
+        self.active_agent_label().map(str::to_string)
+    }
+
     fn apply_harness(&mut self, harness: &nuo_protocol::HarnessSnapshot) {
         self.round_counter = harness.round_counter;
         self.unattended = harness.unattended;
@@ -691,6 +706,10 @@ impl SessionView {
         } else if self.agent_id.is_some() {
             self.workspace_root = None;
         }
+        self.room = harness.room.clone();
+        if self.room.is_none() {
+            self.active_speaker = None;
+        }
     }
 
     /// Replace the active transcript from an authoritative [`ThreadSnapshot`],
@@ -717,6 +736,8 @@ impl SessionView {
         self.tool_display = snap.tool_display.clone();
         self.agent_id = None;
         self.agent_name = None;
+        self.room = None;
+        self.active_speaker = None;
         self.workspace_root = None;
         self.unattended = false;
         self.confinement = None;
@@ -745,6 +766,8 @@ impl SessionView {
             reasoning: None,
             reasoning_expanded: false,
             tool_cards: Vec::new(),
+            speaker_id: None,
+            speaker_name: None,
         });
         self.is_streaming = true;
         self.activity = Some("Waiting for model...".to_string());
@@ -753,6 +776,15 @@ impl SessionView {
     /// Apply a live [`RoundEvent`] for the active thread.
     pub fn apply_round_event(&mut self, thread_id: &str, event: &RoundEvent) {
         match event {
+            RoundEvent::SpeakerStarted {
+                agent_id,
+                agent_name,
+            } => {
+                self.flush_pending_stream();
+                self.active_speaker = Some((agent_id.clone(), agent_name.clone()));
+                self.is_streaming = true;
+                self.activity = Some(format!("{agent_name} speaking…"));
+            }
             RoundEvent::TurnStarted | RoundEvent::StreamStart => {
                 self.is_streaming = true;
             }
@@ -776,6 +808,8 @@ impl SessionView {
                         reasoning: None,
                         reasoning_expanded: false,
                         tool_cards: Vec::new(),
+                        speaker_id: None,
+                        speaker_name: None,
                     });
                 }
             }
@@ -805,6 +839,8 @@ impl SessionView {
                         reasoning: None,
                         reasoning_expanded: false,
                         tool_cards: Vec::new(),
+                        speaker_id: None,
+                        speaker_name: None,
                     });
                 }
                 self.is_streaming = true;
@@ -1048,10 +1084,13 @@ impl SessionView {
                     reasoning: None,
                     reasoning_expanded: false,
                     tool_cards: Vec::new(),
+                    speaker_id: None,
+                    speaker_name: None,
                 });
             }
             RoundEvent::RoundInterrupted(interrupt) => {
                 self.flush_pending_stream();
+                self.active_speaker = None;
                 self.is_streaming = false;
                 self.activity = None;
                 self.pending_permission = None;
@@ -1063,10 +1102,13 @@ impl SessionView {
                     reasoning: None,
                     reasoning_expanded: false,
                     tool_cards: Vec::new(),
+                    speaker_id: None,
+                    speaker_name: None,
                 });
             }
             RoundEvent::RoundCompleted(summary) => {
                 self.flush_pending_stream();
+                self.active_speaker = None;
                 self.is_streaming = false;
                 self.activity = None;
                 self.round_counter = self.round_counter.max(summary.round);
@@ -1076,12 +1118,15 @@ impl SessionView {
             }
             RoundEvent::Error(err) => {
                 self.flush_pending_stream();
+                self.active_speaker = None;
                 self.messages.push(ChatMessage {
                     role: ChatRole::System,
                     text: format!("Error: {err}"),
                     reasoning: None,
                     reasoning_expanded: false,
                     tool_cards: Vec::new(),
+                    speaker_id: None,
+                    speaker_name: None,
                 });
                 self.is_streaming = false;
                 self.activity = None;
@@ -1100,12 +1145,18 @@ impl SessionView {
         if text.is_empty() && reasoning.is_none() && tool_cards.is_empty() {
             return;
         }
+        let (speaker_id, speaker_name) = match &self.active_speaker {
+            Some((id, name)) => (Some(id.clone()), Some(name.clone())),
+            None => (None, None),
+        };
         self.messages.push(ChatMessage {
             role: ChatRole::Assistant,
             text,
             reasoning,
             reasoning_expanded: false,
             tool_cards,
+            speaker_id,
+            speaker_name,
         });
     }
 
@@ -1203,6 +1254,8 @@ fn project_messages(messages: &[Message]) -> Vec<ChatMessage> {
                             output,
                             ui_view: bounded,
                         }],
+                        speaker_id: None,
+                        speaker_name: None,
                     });
                 }
             }
@@ -1245,6 +1298,8 @@ fn project_messages(messages: &[Message]) -> Vec<ChatMessage> {
             reasoning: msg.reasoning_content.clone(),
             reasoning_expanded: false,
             tool_cards,
+            speaker_id: msg.speaker_id.clone(),
+            speaker_name: msg.speaker_name.clone(),
         });
     }
     out
@@ -1255,7 +1310,18 @@ pub fn transcript_markdown(thread_title: &str, session: &SessionView) -> String 
     let mut out = String::new();
     out.push_str(&format!("# {thread_title}\n\n"));
     for message in &session.messages {
-        out.push_str(&format!("## {}\n\n", message.role.label()));
+        let heading = if message.role == ChatRole::Assistant
+            && let Some(speaker) = message
+                .speaker_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            speaker
+        } else {
+            message.role.label()
+        };
+        out.push_str(&format!("## {heading}\n\n"));
         if let Some(reasoning) = &message.reasoning {
             out.push_str("<details>\n<summary>Reasoning</summary>\n\n");
             out.push_str(reasoning);
@@ -1760,6 +1826,7 @@ mod tests {
                 retry_pending: false,
                 role: Some("nx-scout-7b80d0fa0688679ddd8281f8b45c21bd".into()),
                 agent_name: Some("Article scout".into()),
+                room: None,
                 workspace: Some("/tmp/ws".into()),
             }),
         );
@@ -1787,6 +1854,7 @@ mod tests {
                 retry_pending: false,
                 role: Some("philosophist".into()),
                 agent_name: None,
+                room: None,
                 workspace: None,
             }),
         );
@@ -1794,5 +1862,86 @@ mod tests {
         assert!(!view.unattended);
         assert_eq!(view.confinement, Some(true));
         assert!(view.workspace_root.is_none());
+    }
+
+    #[test]
+    fn room_harness_speaker_events_and_transcript_hydration() {
+        let mut room = nuo_protocol::RoomConfig::new(vec![
+            nuo_protocol::RoomMember::new("developer", "Developer"),
+            nuo_protocol::RoomMember::new("auditor", "Release Auditor"),
+        ])
+        .unwrap();
+        room.name = Some("Release Panel".into());
+
+        let mut view = SessionView::default();
+        view.apply_round_event(
+            "t-room",
+            &RoundEvent::HarnessState(nuo_protocol::HarnessSnapshot {
+                loop_status: nuo_protocol::LoopStatus::Running,
+                round_counter: 1,
+                unattended: false,
+                confined: true,
+                workspace_security: Default::default(),
+                retry_pending: false,
+                role: Some("developer".into()),
+                agent_name: Some("Developer".into()),
+                room: Some(room.clone()),
+                workspace: Some("/tmp/ws".into()),
+            }),
+        );
+        assert_eq!(
+            view.header_identity_label().as_deref(),
+            Some("Release Panel (2)")
+        );
+
+        view.apply_round_event(
+            "t-room",
+            &RoundEvent::SpeakerStarted {
+                agent_id: "developer".into(),
+                agent_name: "Developer".into(),
+            },
+        );
+        view.apply_round_event("t-room", &RoundEvent::StreamDelta("Patch ready.".into()));
+        view.apply_round_event("t-room", &RoundEvent::StreamEnd("Patch ready.".into()));
+
+        view.apply_round_event(
+            "t-room",
+            &RoundEvent::SpeakerStarted {
+                agent_id: "auditor".into(),
+                agent_name: "Release Auditor".into(),
+            },
+        );
+        view.apply_round_event("t-room", &RoundEvent::StreamDelta("LGTM.".into()));
+        view.apply_round_event("t-room", &RoundEvent::StreamEnd("LGTM.".into()));
+        view.apply_round_event(
+            "t-room",
+            &RoundEvent::RoundCompleted(nuo_protocol::RoundSummary {
+                round: 1,
+                duration_ms: 100,
+                paused_ms: 0,
+                generation_ms: 100,
+                output_tokens: 0,
+                session_revision: 1,
+            }),
+        );
+
+        assert_eq!(view.messages.len(), 2);
+        assert_eq!(view.messages[0].speaker_id.as_deref(), Some("developer"));
+        assert_eq!(view.messages[0].speaker_name.as_deref(), Some("Developer"));
+        assert_eq!(view.messages[1].speaker_id.as_deref(), Some("auditor"));
+        assert_eq!(
+            view.messages[1].speaker_name.as_deref(),
+            Some("Release Auditor")
+        );
+        assert!(view.active_speaker.is_none());
+
+        // Hydrating from durable Message preserves speaker attribution.
+        let hydrated = project_messages(&[
+            Message::new(Role::User, "Ship?"),
+            Message::new(Role::Assistant, "Ship it.").with_speaker("auditor", "Release Auditor"),
+        ]);
+        assert_eq!(hydrated.len(), 2);
+        assert_eq!(hydrated[1].speaker_id.as_deref(), Some("auditor"));
+        assert_eq!(hydrated[1].speaker_name.as_deref(), Some("Release Auditor"));
     }
 }

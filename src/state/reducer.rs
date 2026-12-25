@@ -1679,6 +1679,8 @@ mod tests {
             reasoning: None,
             reasoning_expanded: false,
             tool_cards: Vec::new(),
+            speaker_id: None,
+            speaker_name: None,
         });
         state.session.messages.push(crate::state::ChatMessage {
             role: crate::state::ChatRole::Assistant,
@@ -1686,6 +1688,8 @@ mod tests {
             reasoning: None,
             reasoning_expanded: false,
             tool_cards: Vec::new(),
+            speaker_id: None,
+            speaker_name: None,
         });
         apply_action(&mut state, UserAction::ToggleFind);
         state.find.query.set("needle");

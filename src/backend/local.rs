@@ -277,6 +277,7 @@ impl LocalOrchestrator {
                 retry_pending: false,
                 role: agent.active_role(),
                 agent_name: agent.active_agent_name(),
+                room: agent.room_config(),
                 workspace: agent
                     .workspace_root()
                     .map(|p| p.to_string_lossy().to_string()),

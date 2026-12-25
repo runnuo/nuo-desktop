@@ -31,7 +31,7 @@ pub fn build(
 
     // Session header
     let title = state.current_thread().map(|t| t.title.clone());
-    let agent_label = state.session.active_agent_label().map(|raw| {
+    let agent_label = state.session.header_identity_label().map(|raw| {
         raw.chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect::<String>()
@@ -304,6 +304,11 @@ pub fn build(
                                     {
                                         f.push_id("streaming_turn");
                                         f.column().cross(Align::Stretch).gap(8.0).show(|f| {
+                                            if let Some((sid, sname)) =
+                                                state.session.active_speaker.as_ref()
+                                            {
+                                                render_speaker_badge(f, &p, sid, sname);
+                                            }
                                             if !state.session.streaming_reasoning.is_empty() {
                                                 render_reasoning_block(
                                                     f,
@@ -353,6 +358,35 @@ pub fn build(
                 });
         });
     f.pop_id();
+}
+
+fn speaker_tint(p: &Palette, key: &str) -> Color {
+    let hash = key.bytes().fold(0u32, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(u32::from(b))
+    });
+    match hash % 3 {
+        0 => p.accent,
+        1 => p.success,
+        _ => p.warning,
+    }
+}
+
+fn render_speaker_badge(f: &mut Frame<'_>, p: &Palette, speaker_id: &str, speaker_name: &str) {
+    let tint = speaker_tint(p, speaker_id);
+    f.row().items_center().gap(6.0).show(|f| {
+        f.text("◆").size(text::MICRO).color(tint).show();
+        f.text(speaker_name)
+            .size(text::SMALL)
+            .weight(600.0)
+            .color(tint)
+            .show();
+        if !speaker_id.trim().is_empty() && !speaker_id.eq_ignore_ascii_case(speaker_name) {
+            f.text(&format!("@{speaker_id}"))
+                .size(text::MICRO)
+                .color(p.faint)
+                .show();
+        }
+    });
 }
 
 fn render_working(f: &mut Frame<'_>, p: &Palette, activity: Option<&str>) {
@@ -727,6 +761,15 @@ fn render_message(
                 }
             }
             ChatRole::Assistant => {
+                if let Some(speaker_name) = msg
+                    .speaker_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let speaker_id = msg.speaker_id.as_deref().unwrap_or(speaker_name);
+                    render_speaker_badge(f, p, speaker_id, speaker_name);
+                }
                 if let Some(reasoning) = &msg.reasoning {
                     render_reasoning_block(
                         f,
