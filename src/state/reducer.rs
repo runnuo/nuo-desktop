@@ -82,6 +82,7 @@ fn reset_backend(state: &mut AppState) {
     state.workflow_id.set("");
     state.workflow_review = None;
     state.workflow_history = None;
+    state.workflow_export_verified_only = false;
     state.workflow_values.clear();
     state.distributions.clear();
     state.revisions.clear();
@@ -197,6 +198,7 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
         UiEvent::ExtensionsLoaded(distributions, revisions, bindings) => {
             state.workflow_review = None;
             state.workflow_history = None;
+            state.workflow_export_verified_only = false;
             state.workflow_values.clear();
             state.distributions = distributions;
             state.setup_review = None;
@@ -210,6 +212,7 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
             state.workflow_values.clear();
             state.workflow_review = None;
             state.workflow_history = None;
+            state.workflow_export_verified_only = false;
             if review.applied {
                 state.toast(
                     format!(

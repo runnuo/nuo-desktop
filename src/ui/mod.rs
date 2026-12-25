@@ -13,6 +13,7 @@ mod sidebar;
 pub mod theme;
 mod titlebar;
 pub mod view_renderer;
+mod workflows;
 
 use optics_app::Application;
 use optics_ui::patterns::{SplitOpts, split_handle};

@@ -1220,6 +1220,7 @@ mod tests {
                         receipt_digest: Some("a".repeat(64)),
                         observed_at: 1_700_000_100,
                         reason: None,
+                        owner_only: false,
                     },
                     EvidenceRecord {
                         source: "index".into(),
@@ -1231,8 +1232,10 @@ mod tests {
                         receipt_digest: Some("b".repeat(64)),
                         observed_at: 1_700_000_101,
                         reason: None,
+                        owner_only: false,
                     },
                 ],
+                owner_only: false,
             }],
             diagnostics: vec![ReportDiagnostic {
                 status: EvidenceStatus::Truncated,
@@ -1243,6 +1246,7 @@ mod tests {
                 url: Some("https://three.example/long".into()),
                 receipt_status: Some(ReceiptStatus::Truncated),
                 observed_at: Some(1_700_000_102),
+                owner_only: false,
             }],
         };
         let view = report.to_ui_view(
