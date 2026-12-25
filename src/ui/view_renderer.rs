@@ -1186,4 +1186,88 @@ mod tests {
             assert_eq!(left.y == right.y && left.x < right.x, split);
         }
     }
+
+    #[test]
+    fn workflow_structured_report_renders_conclusions_evidence_and_diagnostics() {
+        use nuo_protocol::plugin::report::{
+            Conclusion, EvidenceRecord, EvidenceStatus, ReceiptStatus, ReportDiagnostic,
+            WORKFLOW_REPORT_VERSION, WorkflowReport,
+        };
+        use nuo_protocol::plugin::runtime::WorkflowOutcome;
+
+        let report = WorkflowReport {
+            version: WORKFLOW_REPORT_VERSION,
+            cycle: 2,
+            deferred: false,
+            review_required: false,
+            milestone: Some("version".into()),
+            summary: Some("Two independent publishers confirmed 1.85.0.".into()),
+            conclusions: vec![Conclusion {
+                key: "version".into(),
+                value: Some("1.85.0".into()),
+                status: EvidenceStatus::Verified,
+                changed: true,
+                evidence_cycle: 2,
+                reason: None,
+                evidence: vec![
+                    EvidenceRecord {
+                        source: "docs".into(),
+                        publisher: Some("one".into()),
+                        url: "https://one.example/release".into(),
+                        quote: Some("1.85.0".into()),
+                        quote_verified: true,
+                        receipt_status: ReceiptStatus::Confirmed,
+                        receipt_digest: Some("a".repeat(64)),
+                        observed_at: 1_700_000_100,
+                        reason: None,
+                    },
+                    EvidenceRecord {
+                        source: "index".into(),
+                        publisher: Some("two".into()),
+                        url: "https://two.example/index".into(),
+                        quote: Some("1.85.0".into()),
+                        quote_verified: true,
+                        receipt_status: ReceiptStatus::Confirmed,
+                        receipt_digest: Some("b".repeat(64)),
+                        observed_at: 1_700_000_101,
+                        reason: None,
+                    },
+                ],
+            }],
+            diagnostics: vec![ReportDiagnostic {
+                status: EvidenceStatus::Truncated,
+                reason: "truncated".into(),
+                key: None,
+                source: Some("extra".into()),
+                publisher: Some("three".into()),
+                url: Some("https://three.example/long".into()),
+                receipt_status: Some(ReceiptStatus::Truncated),
+                observed_at: Some(1_700_000_102),
+            }],
+        };
+        let view = report.to_ui_view(
+            "survey",
+            serde_json::from_value(serde_json::json!("2023-11-14T22:15:20Z")).ok(),
+            Some(WorkflowOutcome::Succeeded),
+        );
+        let nodes = render_snapshot(&view, &DesktopPlugins::default(), 560.0);
+        let text_nodes: Vec<&str> = nodes.iter().filter_map(|n| n.name.as_deref()).collect();
+        for expected in [
+            "verified",
+            "version = 1.85.0",
+            "docs (one)",
+            "index (two)",
+            "truncated",
+        ] {
+            assert!(
+                text_nodes.iter().any(|t| t.contains(expected)),
+                "Desktop UI missing {expected} in {text_nodes:?}"
+            );
+            assert!(
+                view.fallback.contains(expected),
+                "CLI fallback missing {expected} in:\n{}",
+                view.fallback
+            );
+        }
+    }
 }

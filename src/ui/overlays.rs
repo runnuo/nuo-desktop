@@ -1802,7 +1802,7 @@ fn workflow_management(f: &mut Frame<'_>, state: &mut AppState, actions: &mut Ve
             }
         }
     });
-    let Some(review) = state.workflow_review.as_ref() else {
+    let Some(review) = state.workflow_review.clone() else {
         return;
     };
     if f.action("Close workflow")
@@ -1815,12 +1815,99 @@ fn workflow_management(f: &mut Frame<'_>, state: &mut AppState, actions: &mut Ve
         state.workflow_values.clear();
         return;
     }
-    for line in review.lines() {
-        f.text(&line)
+    if review.history.iter().any(|run| run.structured.is_some()) {
+        f.text(&format!(
+            "{} · {}",
+            review.request.schedule,
+            review.runtime.summary()
+        ))
+        .size(text::SMALL)
+        .color(p.text)
+        .wrap(true)
+        .show();
+        for line in review.runtime.details() {
+            f.text(&line)
+                .size(text::SMALL)
+                .color(p.muted)
+                .wrap(true)
+                .show();
+        }
+        for run in &review.history {
+            f.text(&format!(
+                "Run {} · {} · {:?} · {} changes",
+                run.attempt,
+                run.finished,
+                run.outcome,
+                run.changes.unwrap_or_default()
+            ))
             .size(text::SMALL)
             .color(p.text)
             .wrap(true)
             .show();
+            if let Some(structured) = &run.structured {
+                let view = structured.to_ui_view(
+                    &review.request.schedule,
+                    Some(run.finished),
+                    Some(run.outcome),
+                );
+                super::view_renderer::render(
+                    f,
+                    &format!(
+                        "workflow-history-{}-{}",
+                        review.request.schedule, run.attempt
+                    ),
+                    &view,
+                    super::view_renderer::ViewContext {
+                        state: &state.session.ui_view_state,
+                        plugins: &state.desktop_plugins,
+                    },
+                    560.0,
+                    actions,
+                );
+            } else if let Some(detail) = &run.report {
+                for line in detail.lines() {
+                    f.text(&format!("Report | {}", line.replace(char::is_control, " ")))
+                        .size(text::SMALL)
+                        .color(p.text)
+                        .wrap(true)
+                        .show();
+                }
+            }
+            if run.truncated {
+                f.text("Report truncated")
+                    .size(text::SMALL)
+                    .color(p.warning)
+                    .show();
+            }
+        }
+        for notice in &review.notices {
+            f.text(notice)
+                .size(text::SMALL)
+                .color(p.text)
+                .wrap(true)
+                .show();
+        }
+        if !review.current.is_empty() {
+            f.text("Current configuration")
+                .size(text::SMALL)
+                .color(p.muted)
+                .show();
+            for line in review.current.lines() {
+                f.text(line)
+                    .size(text::SMALL)
+                    .color(p.text)
+                    .wrap(true)
+                    .show();
+            }
+        }
+    } else {
+        for line in review.lines() {
+            f.text(&line)
+                .size(text::SMALL)
+                .color(p.text)
+                .wrap(true)
+                .show();
+        }
     }
     if let Some(token) = &review.confirm {
         if f.action(&format!(
