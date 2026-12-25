@@ -268,7 +268,19 @@ impl LocalOrchestrator {
             thinking: None,
             todos: record.todos.items,
             context_tokens: None,
-            harness_state: None,
+            harness_state: Some(nuo_protocol::HarnessSnapshot {
+                loop_status: nuo_protocol::LoopStatus::Idle,
+                round_counter: record.round_counter,
+                unattended: agent.unattended(),
+                confined: agent.is_confined(),
+                workspace_security: agent.workspace_security(),
+                retry_pending: false,
+                role: agent.active_role(),
+                agent_name: agent.active_agent_name(),
+                workspace: agent
+                    .workspace_root()
+                    .map(|p| p.to_string_lossy().to_string()),
+            }),
             activity: None,
             provider_picker: Some(self.provider_picker.clone()),
             provider_keys: None,

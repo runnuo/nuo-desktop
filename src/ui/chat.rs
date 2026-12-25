@@ -31,6 +31,11 @@ pub fn build(
 
     // Session header
     let title = state.current_thread().map(|t| t.title.clone());
+    let agent_label = state.session.active_agent_label().map(|raw| {
+        raw.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+    });
     let project = state.session_workspace();
     let project_label = super::project_name(&project);
     let model_label = if state.session.model.is_empty()
@@ -57,6 +62,30 @@ pub fn build(
                 .items_center()
                 .gap(8.0)
                 .show(|f| {
+                    if let Some(agent) = agent_label.as_deref().filter(|s| !s.trim().is_empty()) {
+                        f.text(agent)
+                            .max_width(content_w * 0.24)
+                            .size(text::UI)
+                            .weight(600.0)
+                            .color(p.accent)
+                            .ellipsis()
+                            .show();
+                        if state.session.unattended {
+                            f.text("auto")
+                                .size(text::SMALL)
+                                .weight(600.0)
+                                .color(p.warning)
+                                .show();
+                        }
+                        if state.session.confinement == Some(false) {
+                            f.text("open")
+                                .size(text::SMALL)
+                                .weight(600.0)
+                                .color(p.warning)
+                                .show();
+                        }
+                        f.text("·").size(text::UI).color(p.faint).show();
+                    }
                     f.text(project_label)
                         .max_width(content_w * 0.26)
                         .size(text::UI)

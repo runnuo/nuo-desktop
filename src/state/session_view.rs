@@ -616,6 +616,8 @@ pub struct SessionView {
     pub commands: Vec<CommandRecord>,
     pub command_catalog: CommandCatalog,
     pub tool_display: std::collections::BTreeMap<String, ToolDisplaySpec>,
+    pub agent_id: Option<String>,
+    pub agent_name: Option<String>,
     pub workspace_root: Option<std::path::PathBuf>,
     pub queue: Vec<QueuedMessage>,
     pub queue_paused: bool,
@@ -643,6 +645,54 @@ impl SessionView {
         *self = Self::default();
     }
 
+    /// Human-readable display label for the active agent, preferring `agent_name`
+    /// and falling back to `agent_id` on older servers.
+    #[must_use]
+    pub fn active_agent_label(&self) -> Option<&str> {
+        self.agent_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    fn apply_harness(&mut self, harness: &nuo_protocol::HarnessSnapshot) {
+        self.round_counter = harness.round_counter;
+        self.unattended = harness.unattended;
+        self.confinement = Some(harness.confined);
+        if let Some(role) = &harness.role {
+            let changed = self.agent_id.as_deref() != Some(role.as_str());
+            self.agent_id = Some(role.clone());
+            if let Some(name) = harness
+                .agent_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.agent_name = Some(name.to_string());
+            } else if changed {
+                self.agent_name = None;
+            }
+        } else if let Some(name) = harness
+            .agent_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.agent_name = Some(name.to_string());
+        }
+        if let Some(ws) = harness.workspace.as_deref() {
+            self.workspace_root = Some(std::path::PathBuf::from(ws));
+        } else if self.agent_id.is_some() {
+            self.workspace_root = None;
+        }
+    }
+
     /// Replace the active transcript from an authoritative [`ThreadSnapshot`],
     /// preserving historical assistant tool calls paired with their `Role::Tool`
     /// results.
@@ -665,11 +715,14 @@ impl SessionView {
         self.commands = snap.commands.clone();
         self.command_catalog = snap.command_catalog.clone().unwrap_or_default();
         self.tool_display = snap.tool_display.clone();
-        self.workspace_root = snap
-            .harness_state
-            .as_ref()
-            .and_then(|h| h.workspace.as_deref())
-            .map(std::path::PathBuf::from);
+        self.agent_id = None;
+        self.agent_name = None;
+        self.workspace_root = None;
+        self.unattended = false;
+        self.confinement = None;
+        if let Some(harness) = &snap.harness_state {
+            self.apply_harness(harness);
+        }
         self.queue.clear();
         self.queue_paused = false;
         self.activity = snap.activity.clone();
@@ -761,6 +814,9 @@ impl SessionView {
             }
             RoundEvent::ConfinementChanged(enabled) => {
                 self.confinement = Some(*enabled);
+            }
+            RoundEvent::HarnessState(harness) => {
+                self.apply_harness(harness);
             }
             RoundEvent::RetryScheduled {
                 attempt,
@@ -1688,5 +1744,55 @@ mod tests {
         ui_state.select_tab("c1::tabs".into(), 2);
         assert_eq!(ui_state.active_tab("c1::tabs", 3), 2);
         assert_eq!(ui_state.active_tab("c1::tabs", 2), 1);
+    }
+
+    #[test]
+    fn harness_state_hydrates_agent_display_name_and_posture() {
+        let mut view = SessionView::default();
+        view.apply_round_event(
+            "t1",
+            &RoundEvent::HarnessState(nuo_protocol::HarnessSnapshot {
+                loop_status: nuo_protocol::LoopStatus::Idle,
+                round_counter: 1,
+                unattended: true,
+                confined: false,
+                workspace_security: Default::default(),
+                retry_pending: false,
+                role: Some("nx-scout-7b80d0fa0688679ddd8281f8b45c21bd".into()),
+                agent_name: Some("Article scout".into()),
+                workspace: Some("/tmp/ws".into()),
+            }),
+        );
+        assert_eq!(
+            view.agent_id.as_deref(),
+            Some("nx-scout-7b80d0fa0688679ddd8281f8b45c21bd")
+        );
+        assert_eq!(view.active_agent_label(), Some("Article scout"));
+        assert!(view.unattended);
+        assert_eq!(view.confinement, Some(false));
+        assert_eq!(
+            view.workspace_root.as_deref(),
+            Some(std::path::Path::new("/tmp/ws"))
+        );
+
+        // Switching to a legacy server snapshot without agent_name clears stale display name.
+        view.apply_round_event(
+            "t1",
+            &RoundEvent::HarnessState(nuo_protocol::HarnessSnapshot {
+                loop_status: nuo_protocol::LoopStatus::Idle,
+                round_counter: 2,
+                unattended: false,
+                confined: true,
+                workspace_security: Default::default(),
+                retry_pending: false,
+                role: Some("philosophist".into()),
+                agent_name: None,
+                workspace: None,
+            }),
+        );
+        assert_eq!(view.active_agent_label(), Some("philosophist"));
+        assert!(!view.unattended);
+        assert_eq!(view.confinement, Some(true));
+        assert!(view.workspace_root.is_none());
     }
 }
