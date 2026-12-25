@@ -1048,12 +1048,12 @@ fn settings_general(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<U
         .unwrap_or_else(|| "Plain (default)".to_string());
     f.row().items_center().gap(10.0).show(|f| {
         f.column().flex(1.0).show(|f| {
-            f.text("Default role")
+            f.text("Default agent")
                 .size(text::UI)
                 .weight(530.0)
                 .color(p.text)
                 .show();
-            f.text("Role assigned when a new session starts.")
+            f.text("Agent assigned when a new session starts.")
                 .size(text::SMALL)
                 .color(p.muted)
                 .show();
@@ -1331,6 +1331,39 @@ fn settings_about(state: &AppState, f: &mut Frame<'_>) {
         .show();
 }
 
+fn matches_extension(
+    query: &str,
+    id: &str,
+    name: &str,
+    description: Option<&str>,
+    keywords: &[String],
+) -> bool {
+    [id, name, description.unwrap_or_default()]
+        .into_iter()
+        .chain(keywords.iter().map(String::as_str))
+        .any(|field| field.to_lowercase().contains(query))
+}
+
+#[cfg(test)]
+#[test]
+fn extensions_are_searchable_by_purpose() {
+    assert!(matches_extension(
+        "public",
+        "web",
+        "Web",
+        Some("Read Public pages"),
+        &[]
+    ));
+    assert!(matches_extension(
+        "search",
+        "web",
+        "Web",
+        None,
+        &["Search".into()]
+    ));
+    assert!(!matches_extension("shell", "web", "Web", None, &[]));
+}
+
 fn plugin_rows(
     plugins: &[PluginSummary],
     query: &str,
@@ -1342,9 +1375,7 @@ fn plugin_rows(
     let filtered: Vec<&PluginSummary> = plugins
         .iter()
         .filter(|p| {
-            q.is_empty()
-                || p.id.to_lowercase().contains(&q)
-                || p.name.to_lowercase().contains(&q)
+            matches_extension(&q, &p.id, &p.name, p.description.as_deref(), &p.keywords)
                 || p.runtime.to_lowercase().contains(&q)
         })
         .collect();
@@ -1384,7 +1415,9 @@ fn plugin_rows(
                     let tone = match plugin.admission {
                         PluginAdmission::Trusted => p.success,
                         PluginAdmission::NotRequired => p.faint,
-                        PluginAdmission::Pending | PluginAdmission::DigestChanged => p.warning,
+                        PluginAdmission::Pending
+                        | PluginAdmission::Expired
+                        | PluginAdmission::DigestChanged => p.warning,
                         PluginAdmission::Revoked | PluginAdmission::Invalid => p.danger,
                     };
                     f.text(plugin.admission.as_str())
@@ -1392,16 +1425,25 @@ fn plugin_rows(
                         .color(tone)
                         .show();
                 });
-                f.text(&format!("{:?} · {}", plugin.kind, plugin.runtime))
-                    .size(text::MICRO)
-                    .color(p.faint)
-                    .show();
+                if let Some(description) = &plugin.description {
+                    f.text(description)
+                        .size(text::SMALL)
+                        .color(p.muted)
+                        .wrap(true)
+                        .show();
+                }
+                let mut info = format!("{:?} · {}", plugin.kind, plugin.runtime);
+                if let Some(version) = &plugin.version {
+                    info.push_str(&format!(" · {version}"));
+                }
+                f.text(&info).size(text::MICRO).color(p.faint).show();
                 f.row().gap(4.0).show(|f| {
                     if matches!(
                         plugin.admission,
                         PluginAdmission::Pending
                             | PluginAdmission::DigestChanged
                             | PluginAdmission::Revoked
+                            | PluginAdmission::Expired
                     ) && f
                         .action("Approve")
                         .id("plugin_approve")
@@ -1671,6 +1713,176 @@ fn profile_row(
         });
 }
 
+fn workflow_inputs(
+    f: &mut Frame<'_>,
+    revision: &nuo_protocol::plugin::bundle::Revision,
+    buffers: &mut std::collections::BTreeMap<String, optics_ui::TextBuf>,
+    editing: bool,
+) -> nuo_protocol::plugin::inputs::Values {
+    use nuo_protocol::plugin::inputs::{POLICY_FIELDS, Values, fields};
+    let p = theme::palette(f);
+    let mut current = revision.input_defaults.clone();
+    current.extend(
+        buffers
+            .iter()
+            .map(|(k, b)| (k.clone(), b.as_str().to_string())),
+    );
+    let mut changes = Values::new();
+    let plugin_fields = fields(&revision.manifest.inputs, &current);
+    for (key, label) in plugin_fields
+        .into_iter()
+        .chain(
+            [
+                ("plan.prompt", "Objective"),
+                (
+                    "plan.every_secs",
+                    "Automatic interval in seconds (60–31536000, requires spending cap)",
+                ),
+            ]
+            .into_iter()
+            .filter(|_| editing)
+            .map(|(k, l)| (k.into(), l.into())),
+        )
+        .chain(POLICY_FIELDS.map(|(k, l)| (k.to_owned(), l.to_owned())))
+    {
+        let default = revision
+            .input_defaults
+            .get(&key)
+            .map(String::as_str)
+            .unwrap_or_default();
+        let buf = buffers.entry(key.clone()).or_insert_with(|| {
+            optics_ui::TextBuf::new(if key == "plan.prompt" { 32768 } else { 4096 }, default)
+        });
+        f.text(&label)
+            .size(text::SMALL)
+            .color(p.muted)
+            .wrap(true)
+            .show();
+        f.field(
+            &format!("workflow-{editing}-{}-{key}", revision.digest),
+            buf,
+        )
+        .placeholder(if key.starts_with("plan.") {
+            "Use preset"
+        } else {
+            "Required"
+        })
+        .height(28.0)
+        .show();
+        let value = buf.as_str();
+        if value.as_ref() != default {
+            changes.insert(key, value.to_string());
+        }
+    }
+    changes
+}
+
+fn workflow_view(schedule: String) -> UserAction {
+    use nuo_protocol::plugin::management::{Change, WorkflowChange};
+    UserAction::ManageWorkflow(WorkflowChange {
+        schedule,
+        operation: Change::View,
+        values: Default::default(),
+        confirm: None,
+    })
+}
+
+fn workflow_management(f: &mut Frame<'_>, state: &mut AppState, actions: &mut Vec<UserAction>) {
+    use nuo_protocol::plugin::{management::Change, runtime::WorkflowState};
+    let p = theme::palette(f);
+    f.row().gap(6.0).items_center().show(|f| {
+        f.field("workflow_lookup", &mut state.workflow_id)
+            .placeholder("Plan ID including archived plans")
+            .height(28.0)
+            .show();
+        if f.action("View history").height(26.0).show().clicked {
+            let id = state.workflow_id.as_str();
+            if !id.trim().is_empty() {
+                actions.push(workflow_view(id.trim().into()));
+            }
+        }
+    });
+    let Some(review) = state.workflow_review.as_ref() else {
+        return;
+    };
+    if f.action("Close workflow")
+        .subtle()
+        .height(24.0)
+        .show()
+        .clicked
+    {
+        state.workflow_review = None;
+        state.workflow_values.clear();
+        return;
+    }
+    for line in review.lines() {
+        f.text(&line)
+            .size(text::SMALL)
+            .color(p.text)
+            .wrap(true)
+            .show();
+    }
+    if let Some(token) = &review.confirm {
+        if f.action(&format!(
+            "Confirm {:?} · {}",
+            review.request.operation, review.request.schedule
+        ))
+        .height(28.0)
+        .show()
+        .clicked
+        {
+            let mut request = review.request.clone();
+            request.confirm = Some(token.clone());
+            actions.push(UserAction::ManageWorkflow(request));
+        }
+        if f.action("Back to plan")
+            .subtle()
+            .height(26.0)
+            .show()
+            .clicked
+        {
+            actions.push(workflow_view(review.request.schedule.clone()));
+        }
+        return;
+    }
+    let mut preview = |operation, values| {
+        let mut change = review.request.clone();
+        change.operation = operation;
+        change.values = values;
+        actions.push(UserAction::ManageWorkflow(change));
+    };
+    match review.runtime.state {
+        WorkflowState::Archived => {}
+        WorkflowState::Paused => {
+            if let Some(mut revision) = state
+                .revisions
+                .iter()
+                .find(|r| r.digest == review.digest)
+                .cloned()
+            {
+                revision.input_defaults.clone_from(&review.defaults);
+                let values = workflow_inputs(f, &revision, &mut state.workflow_values, true);
+                if !values.is_empty() && f.action("Review edits").height(26.0).show().clicked {
+                    preview(Change::Edit, values);
+                }
+            }
+            for (op, label) in [
+                (Change::Resume, "Review resume"),
+                (Change::Archive, "Review archive"),
+            ] {
+                if f.action(label).height(26.0).show().clicked {
+                    preview(op, Default::default());
+                }
+            }
+        }
+        _ => {
+            if f.action("Review pause").height(26.0).show().clicked {
+                preview(Change::Pause, Default::default());
+            }
+        }
+    }
+}
+
 fn plugins_modal(
     state: &mut AppState,
     f: &mut Frame<'_>,
@@ -1714,13 +1926,14 @@ fn plugins_modal(
                             .flex(1.0)
                             .show();
                     });
-                if f.action("Install folder…")
-                    .id("plugins_install")
-                    .icon(icons.folder)
-                    .subtle()
-                    .height(metric::ROW)
-                    .show()
-                    .clicked
+                if state.active_kind() == Some(crate::state::ActiveBackendKind::LocalDaemon)
+                    && f.action("Install folder…")
+                        .id("plugins_install")
+                        .icon(icons.folder)
+                        .subtle()
+                        .height(metric::ROW)
+                        .show()
+                        .clicked
                     && let Some(uri) =
                         optics_window::pick_folder(Some("Select server plugin directory"))
                     && let Some(path) = optics_window::file_uri_to_path(&uri)
@@ -1729,23 +1942,34 @@ fn plugins_modal(
                 }
             });
             f.row().items_center().gap(4.0).show(|f| {
-                for (label, kind) in [
-                    ("Reload providers", PluginKind::Provider),
-                    ("Reload tools", PluginKind::Tool),
-                    ("Reload roles", PluginKind::Role),
-                ] {
-                    if f.action(label)
-                        .id(match kind {
-                            PluginKind::Provider => "plugins_reload_providers",
-                            PluginKind::Tool => "plugins_reload_tools",
-                            _ => "plugins_reload_roles",
-                        })
-                        .subtle()
-                        .height(24.0)
-                        .show()
-                        .clicked
-                    {
-                        actions.push(UserAction::ReloadPlugins(kind));
+                if f.action("Refresh")
+                    .id("plugins_refresh_actions")
+                    .subtle()
+                    .height(24.0)
+                    .show()
+                    .clicked
+                {
+                    actions.push(UserAction::RefreshPlugins);
+                }
+                if state.active_kind() == Some(crate::state::ActiveBackendKind::LocalDaemon) {
+                    for (label, kind) in [
+                        ("Reload providers", PluginKind::Provider),
+                        ("Reload tools", PluginKind::Tool),
+                        ("Reload agents", PluginKind::Agent),
+                    ] {
+                        if f.action(label)
+                            .id(match kind {
+                                PluginKind::Provider => "plugins_reload_providers",
+                                PluginKind::Tool => "plugins_reload_tools",
+                                _ => "plugins_reload_roles",
+                            })
+                            .subtle()
+                            .height(24.0)
+                            .show()
+                            .clicked
+                        {
+                            actions.push(UserAction::ReloadPlugins(kind));
+                        }
                     }
                 }
                 if state.server_plugins_loading {
@@ -1757,7 +1981,311 @@ fn plugins_modal(
             let plugins = state.server_plugins.clone();
             f.scroll_area("plugins_scroll").flex(1.0).show(|f| {
                 f.column().cross(Align::Stretch).gap(4.0).show(|f| {
-                    plugin_rows(&plugins, &query, f, actions);
+                    use nuo_protocol::plugin::bundle::Operation;
+                    if state.active_kind() == Some(crate::state::ActiveBackendKind::LocalDaemon) {
+                        workflow_management(f, state, actions);
+                    }
+                    if let Some(view) = &state.extension_result {
+                        super::view_renderer::render(
+                            f,
+                            "plugin-result",
+                            view,
+                            super::view_renderer::ViewContext {
+                                state: &state.session.ui_view_state,
+                                plugins: &state.desktop_plugins,
+                            },
+                            560.0,
+                            actions,
+                        );
+                    }
+                    for revision in &state.distributions {
+                        let m = &revision.metadata;
+                        let contract = &revision.contract;
+                        if !matches_extension(
+                            &query,
+                            &m.id,
+                            &m.name,
+                            Some(&m.description),
+                            &m.details.keywords,
+                        ) && !contract.provides.groups().into_iter().any(|(group, ids)| {
+                            !ids.is_empty()
+                                && (group.contains(&query)
+                                    || ids.iter().any(|id| id.contains(&query)))
+                        }) {
+                            continue;
+                        }
+                        f.text(&format!(
+                            "{} · {} · {}",
+                            m.name,
+                            m.version,
+                            revision.digest.chars().take(12).collect::<String>()
+                        ))
+                        .size(text::UI)
+                        .color(p.text)
+                        .show();
+                        f.text(&m.description)
+                            .size(text::SMALL)
+                            .color(p.muted)
+                            .wrap(true)
+                            .show();
+                        for (label, ids) in [
+                            ("Requires tools", &contract.dependencies.tools),
+                            ("Requires agents", &contract.dependencies.agents),
+                        ] {
+                            if !ids.is_empty() {
+                                f.text(&format!("{label} · {}", ids.join(", ")))
+                                    .size(text::SMALL)
+                                    .color(p.muted)
+                                    .wrap(true)
+                                    .show();
+                            }
+                        }
+                        for (group, ids) in contract.provides.groups() {
+                            for id in ids {
+                                let key = format!("{group}/{id}");
+                                if let Some(request) = contract.permissions.get(&key) {
+                                    f.text(&format!("{key} · {request}"))
+                                        .size(text::SMALL)
+                                        .color(p.muted)
+                                        .wrap(true)
+                                        .show();
+                                }
+                                let owner = nuo_protocol::extension_contract::MemberOrigin {
+                                    extension: m.id.clone(),
+                                    revision: revision.digest.clone(),
+                                    member: id.clone(),
+                                };
+                                let runtime = owner.runtime_id();
+                                let active = if group == "workflows" {
+                                    state
+                                        .revisions
+                                        .iter()
+                                        .any(|r| r.manifest.origin.as_ref() == Some(&owner))
+                                } else {
+                                    plugins.iter().any(|p| {
+                                        p.id == runtime
+                                            && p.kind.heading().eq_ignore_ascii_case(group)
+                                    })
+                                };
+                                if active {
+                                    f.text(&format!("Installed · {key}"))
+                                        .size(text::SMALL)
+                                        .color(p.muted)
+                                        .show();
+                                    continue;
+                                }
+                                if f.action(&format!("Activate {key}"))
+                                    .id(&format!("activate-{}-{key}", revision.digest))
+                                    .subtle()
+                                    .height(24.0)
+                                    .show()
+                                    .clicked
+                                {
+                                    actions.push(UserAction::ActivateMember {
+                                        digest: revision.digest.clone(),
+                                        group: group.to_owned(),
+                                        id: id.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        if f.action("Remove staged copy (keep installed members)")
+                            .id(&format!("remove-{}", revision.digest))
+                            .subtle()
+                            .height(24.0)
+                            .show()
+                            .clicked
+                        {
+                            actions.push(UserAction::RemoveDistribution(revision.digest.clone()));
+                        }
+                    }
+                    for revision in &state.revisions {
+                        let m = &revision.manifest;
+                        if !matches_extension(
+                            &query,
+                            &m.id,
+                            &m.name,
+                            m.description.as_deref(),
+                            &m.metadata.keywords,
+                        ) {
+                            continue;
+                        }
+                        let label = format!(
+                            "{} · {} · {}",
+                            m.name,
+                            m.version,
+                            revision.digest.chars().take(12).collect::<String>()
+                        );
+                        f.text(&label).size(text::UI).color(p.text).show();
+                        if let Some(description) = &m.description {
+                            f.text(description)
+                                .size(text::SMALL)
+                                .color(p.muted)
+                                .wrap(true)
+                                .show();
+                        }
+                        if state.active_kind() == Some(crate::state::ActiveBackendKind::LocalDaemon)
+                            && m.setup_trigger().is_some()
+                        {
+                            let open = state.setup_digest.as_ref() == Some(&revision.digest);
+                            if f.action(if open {
+                                "Cancel setup"
+                            } else {
+                                "Set up workflow"
+                            })
+                            .id(&format!("setup-{}", revision.digest))
+                            .subtle()
+                            .height(26.0)
+                            .show()
+                            .clicked
+                            {
+                                state.setup_digest = (!open).then(|| revision.digest.clone());
+                                state.setup_review = None;
+                                state.setup_values.clear();
+                                state.setup_id.set("");
+                                state.setup_prompt.set("");
+                            }
+                            if state.setup_digest.as_ref() == Some(&revision.digest) {
+                                if let Some(session) = state.session.thread_id.clone() {
+                                    f.text(&format!("Parent thread · {session}"))
+                                        .size(text::SMALL)
+                                        .color(p.muted)
+                                        .wrap(true)
+                                        .show();
+                                    f.field("setup_id", &mut state.setup_id)
+                                        .placeholder("New plan ID")
+                                        .height(28.0)
+                                        .show();
+                                    f.field("setup_prompt", &mut state.setup_prompt)
+                                        .placeholder("Objective (leave blank to use preset)")
+                                        .height(28.0)
+                                        .show();
+                                    let input = state.setup_prompt.as_str();
+                                    let prompt = input.trim();
+                                    let mut request = nuo_protocol::plugin::setup::WorkflowSetup {
+                                        values: workflow_inputs(
+                                            f,
+                                            revision,
+                                            &mut state.setup_values,
+                                            false,
+                                        ),
+                                        digest: revision.digest.clone(),
+                                        schedule: state.setup_id.as_str().trim().into(),
+                                        session,
+                                        prompt: (!prompt.is_empty()).then(|| prompt.to_owned()),
+                                        confirm: None,
+                                    };
+                                    if !state.server_plugins_loading
+                                        && !request.schedule.is_empty()
+                                        && f.action("Preview permissions and plan")
+                                            .height(26.0)
+                                            .show()
+                                            .clicked
+                                    {
+                                        actions.push(UserAction::SetupWorkflow(request.clone()));
+                                    }
+                                    if let Some(review) =
+                                        state.setup_review.as_ref().filter(|r| r.request == request)
+                                    {
+                                        for line in review.lines() {
+                                            f.text(&line)
+                                                .size(text::SMALL)
+                                                .color(p.text)
+                                                .wrap(true)
+                                                .show();
+                                        }
+                                        if review.confirm.is_some()
+                                            && !state.server_plugins_loading
+                                            && f.action(
+                                                "Accept server grants and create manual plan",
+                                            )
+                                            .height(28.0)
+                                            .show()
+                                            .clicked
+                                        {
+                                            request.confirm.clone_from(&review.confirm);
+                                            actions.push(UserAction::SetupWorkflow(request));
+                                        }
+                                    }
+                                } else {
+                                    f.text("Open a saved user thread to set up this workflow.")
+                                        .size(text::SMALL)
+                                        .color(p.muted)
+                                        .show();
+                                }
+                            }
+                        }
+                        for b in state
+                            .bindings
+                            .iter()
+                            .filter(|b| b.revision.digest == revision.digest)
+                        {
+                            f.row().gap(6.0).items_center().show(|f| {
+                                f.text(&b.schedule).size(text::SMALL).color(p.faint).show();
+                                if state.active_kind()
+                                    == Some(crate::state::ActiveBackendKind::LocalDaemon)
+                                    && f.action("Manage")
+                                        .id(&format!("manage-{}", b.schedule))
+                                        .subtle()
+                                        .height(24.0)
+                                        .show()
+                                        .clicked
+                                {
+                                    actions.push(workflow_view(b.schedule.clone()));
+                                }
+                                for a in b.available() {
+                                    let trigger = a.operation == Operation::Trigger;
+                                    if trigger
+                                        && b.runtime
+                                            .as_ref()
+                                            .is_some_and(|r| r.signal_pending == Some(true))
+                                    {
+                                        continue;
+                                    }
+                                    let label = if trigger {
+                                        format!("New run · {}", a.title)
+                                    } else {
+                                        a.title.clone()
+                                    };
+                                    if f.action(&label)
+                                        .id(&format!("extension-{}-{}", b.schedule, a.id))
+                                        .subtle()
+                                        .height(24.0)
+                                        .show()
+                                        .clicked
+                                    {
+                                        actions.push(UserAction::InvokeExtension(b.invocation(
+                                            a,
+                                            trigger.then(|| uuid::Uuid::new_v4().to_string()),
+                                        )));
+                                    }
+                                }
+                            });
+                            if let Some(runtime) = &b.runtime {
+                                let attention = runtime
+                                    .readiness
+                                    .as_ref()
+                                    .is_some_and(|r| r.needs_attention());
+                                f.text(&runtime.summary())
+                                    .size(text::SMALL)
+                                    .color(if attention { p.warning } else { p.muted })
+                                    .wrap(true)
+                                    .show();
+                                for line in runtime.details() {
+                                    f.text(&line)
+                                        .size(text::SMALL)
+                                        .color(p.muted)
+                                        .wrap(true)
+                                        .show();
+                                }
+                            }
+                        }
+                    }
+                    if !plugins.is_empty()
+                        || (state.revisions.is_empty() && state.distributions.is_empty())
+                    {
+                        plugin_rows(&plugins, &query, f, actions);
+                    }
                 });
             });
         },

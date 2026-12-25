@@ -26,7 +26,7 @@ const BUILTIN_SLASH: &[(&str, &str)] = &[
     ("inspector", "Toggle the inspector"),
     ("queue", "Show the follow-up queue"),
     ("tasks", "Show the task list"),
-    ("role", "Set the role for the next session"),
+    ("agent", "Set the agent for the next session"),
     ("help", "Show keyboard shortcuts"),
 ];
 
@@ -259,7 +259,7 @@ pub fn build(
     let roles: Vec<(String, String)> = state
         .server_plugins
         .iter()
-        .filter(|p| p.kind == nuo_protocol::PluginKind::Role)
+        .filter(|p| p.kind == nuo_protocol::PluginKind::Agent)
         .map(|p| (p.id.clone(), p.name.clone()))
         .collect();
     let selected_role = state.selected_role.clone();
@@ -361,7 +361,7 @@ pub fn build(
                             .id("composer_role")
                             .subtle()
                             .height(metric::ROW)
-                            .tooltip(&format!("Next session role · {role_label}"))
+                            .tooltip(&format!("Next session agent · {role_label}"))
                             .show()
                             .clicked
                     {

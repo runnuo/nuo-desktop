@@ -6,6 +6,49 @@ Native GPU-accelerated desktop workbench for **Nuo**, built on [`nuo-lib`](../nu
 
 [Icon set](docs/dev/screenshots/icons.png) · [First launch](docs/dev/screenshots/welcome.png) · [Workspace](docs/dev/screenshots/workspace.png) · [Empty session](docs/dev/screenshots/new-session.png) · [Conversation](docs/dev/screenshots/session.png) · [Compact layout](docs/dev/screenshots/compact.png)
 
+## Agents
+
+Use the agent selector or `/agent NAME` to select the definition for the
+next session. Existing threads retain their own agent state. The previous
+`/role` command remains available as an alias.
+
+## Server plugin actions
+
+Open **Server plugins** while connected to a daemon. Refresh to discover
+the actions available on each schedule. The local daemon allows package
+installation. Remote connections expose only explicitly shared actions.
+A run button requests work and can incur model charges. In-process
+sessions have no daemon action catalog.
+
+On the local daemon, open a saved thread and choose **Set up workflow**
+on an installed preset with a manual trigger. Enter a fresh plan ID and an
+optional objective. The workflow declares its editable fields. Change the
+record count to add or remove rows. Fill every new row. For Scout, review
+the topic, publisher and public HTTPS URL of each source. The approved pages
+follow the edited URLs. Blank server policy controls retain preset values.
+Manual cooldown limits trigger frequency without scheduling automatic runs.
+Preview the plan, limits and server-wide agent grants.
+Resolve missing prerequisites and preview again. Confirm to create the
+manual plan. Refresh the catalog and check live permissions before choosing
+**New run**. Creating the plan sends no model requests.
+
+Choose **Manage** on a configured plan or enter its ID under **View history**.
+Review the last ten reports and usage. Pause before editing or archiving.
+For an unused manual plan, enter an automatic interval and a lifetime spending
+cap to switch to periodic runs. Review the diff, confirm the edit and review
+resume separately. Work may start immediately on resume. Archive preserves
+existing history for lookup by ID. Agent grants stay in effect.
+
+A local workflow marked **check prerequisites** includes guidance for
+the parent session, default model route, agent grants and tool dependencies.
+Open a saved parent thread and refresh for live tool availability.
+The panel never starts a session or changes permissions on refresh.
+
+Local schedules show recent task results, cost, pending signals and
+failure delays. Refresh after requesting a run. Desktop hides the run
+button until refresh and while a signal is pending. A fresh click creates
+a separate request. Remote connections receive no runtime snapshot.
+
 ## Working with sessions
 
 Click the workspace row to choose a folder and start a session, or resume a recent one. Starter prompts fill an empty editor for review. Ctrl+K searches commands and session titles by project. A dot marks inactive tabs with drafts. Drafts stay in memory when you close and reopen a tab. Disconnecting, switching backends or exiting clears them.

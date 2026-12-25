@@ -216,7 +216,10 @@ mod tests {
         state.show_model_picker = true;
         state.inspector_open = true;
         state.server_plugins = vec![PluginSummary {
-            kind: PluginKind::Role,
+            version: Some("1.0.0".into()),
+            description: Some("Example extension".into()),
+            keywords: vec!["example".into()],
+            kind: PluginKind::Agent,
             id: "developer".to_string(),
             name: "Developer".to_string(),
             runtime: "data".to_string(),
@@ -467,7 +470,10 @@ mod tests {
         let _ = crate::state::reducer::apply_event(
             &mut state,
             crate::state::UiEvent::PluginInventoryLoaded(vec![PluginSummary {
-                kind: PluginKind::Role,
+                version: Some("1.0.0".into()),
+                description: Some("Example extension".into()),
+                keywords: vec!["example".into()],
+                kind: PluginKind::Agent,
                 id: "review".into(),
                 name: "Reviewer".into(),
                 runtime: "data".into(),
@@ -520,7 +526,10 @@ mod tests {
         state.session.thread_id = Some("t-1".into());
         state.session.available_models = vec![demo_model()];
         state.server_plugins = vec![PluginSummary {
-            kind: PluginKind::Role,
+            version: Some("1.0.0".into()),
+            description: Some("Example extension".into()),
+            keywords: vec!["example".into()],
+            kind: PluginKind::Agent,
             id: "developer".into(),
             name: "Developer".into(),
             runtime: "data".into(),

@@ -83,6 +83,9 @@ pub enum ConnectionState {
 /// Lightweight UI projection of a [`nuo_protocol::PluginInventoryEntry`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginSummary {
+    pub version: Option<String>,
+    pub description: Option<String>,
+    pub keywords: Vec<String>,
     pub kind: PluginKind,
     pub id: String,
     pub name: String,
@@ -98,7 +101,21 @@ impl PluginSummary {
             .map(|entry| Self {
                 kind: entry.kind,
                 id: entry.id.clone(),
-                name: entry.name.clone(),
+                name: entry.origin.as_ref().map_or_else(
+                    || entry.name.clone(),
+                    |o| {
+                        format!(
+                            "{} · {}/{}@{}",
+                            entry.name,
+                            o.extension,
+                            o.member,
+                            o.revision.chars().take(12).collect::<String>()
+                        )
+                    },
+                ),
+                version: entry.version.clone(),
+                description: entry.description.clone(),
+                keywords: entry.metadata.keywords.clone(),
                 runtime: entry.runtime.clone(),
                 admission: entry.admission,
             })
@@ -118,6 +135,14 @@ pub enum UiEvent {
     },
     Disconnected,
     PluginInventoryLoaded(Vec<PluginSummary>),
+    ExtensionsLoaded(
+        Vec<nuo_protocol::extension_contract::ExtensionRevision>,
+        Vec<nuo_protocol::plugin::bundle::Revision>,
+        Vec<nuo_protocol::plugin::bundle::Binding>,
+    ),
+    ChangeReviewed(Box<nuo_protocol::plugin::management::ChangeReview>),
+    WorkflowReviewed(Box<nuo_protocol::plugin::setup::SetupReview>),
+    ExtensionResult(nuo_ui_view::UiView),
     PluginActionCompleted {
         summary: String,
         plugins: Vec<PluginSummary>,
@@ -229,6 +254,9 @@ pub enum UserAction {
         token: Option<String>,
     },
     RefreshPlugins,
+    ManageWorkflow(nuo_protocol::plugin::management::WorkflowChange),
+    SetupWorkflow(nuo_protocol::plugin::setup::WorkflowSetup),
+    InvokeExtension(nuo_protocol::plugin::bundle::Invocation),
     ApprovePlugin {
         kind: PluginKind,
         id: String,
@@ -238,6 +266,12 @@ pub enum UserAction {
         id: String,
     },
     ReloadPlugins(PluginKind),
+    ActivateMember {
+        digest: String,
+        group: String,
+        id: String,
+    },
+    RemoveDistribution(String),
     InstallPlugin {
         source: String,
     },
@@ -353,6 +387,9 @@ pub enum UserAction {
 pub enum BackendCmd {
     Connect(StartupMode),
     RefreshPlugins,
+    ManageWorkflow(nuo_protocol::plugin::management::WorkflowChange),
+    SetupWorkflow(nuo_protocol::plugin::setup::WorkflowSetup),
+    InvokeExtension(nuo_protocol::plugin::bundle::Invocation),
     ApprovePlugin {
         kind: PluginKind,
         id: String,
@@ -362,6 +399,12 @@ pub enum BackendCmd {
         id: String,
     },
     ReloadPlugins(PluginKind),
+    ActivateMember {
+        digest: String,
+        group: String,
+        id: String,
+    },
+    RemoveDistribution(String),
     InstallPlugin {
         source: String,
     },
@@ -627,6 +670,18 @@ pub struct AppState {
     pub show_model_picker: bool,
     pub desktop_plugins: crate::platform::plugins::DesktopPlugins,
     pub server_plugins: Vec<PluginSummary>,
+    pub distributions: Vec<nuo_protocol::extension_contract::ExtensionRevision>,
+    pub revisions: Vec<nuo_protocol::plugin::bundle::Revision>,
+    pub bindings: Vec<nuo_protocol::plugin::bundle::Binding>,
+    pub setup_values: std::collections::BTreeMap<String, TextBuf>,
+    pub workflow_id: TextBuf,
+    pub workflow_review: Option<Box<nuo_protocol::plugin::management::ChangeReview>>,
+    pub workflow_values: std::collections::BTreeMap<String, TextBuf>,
+    pub setup_digest: Option<String>,
+    pub setup_id: TextBuf,
+    pub setup_prompt: TextBuf,
+    pub setup_review: Option<Box<nuo_protocol::plugin::setup::SetupReview>>,
+    pub extension_result: Option<nuo_ui_view::UiView>,
     pub server_plugins_loading: bool,
     pub show_plugins_drawer: bool,
     pub show_connection_panel: bool,
@@ -769,6 +824,18 @@ impl AppState {
             show_model_picker: false,
             desktop_plugins: Default::default(),
             server_plugins: Vec::new(),
+            distributions: vec![],
+            revisions: vec![],
+            bindings: vec![],
+            setup_values: Default::default(),
+            workflow_id: TextBuf::new(48, ""),
+            workflow_review: None,
+            workflow_values: Default::default(),
+            setup_digest: None,
+            setup_id: TextBuf::new(128, ""),
+            setup_prompt: TextBuf::new(4096, ""),
+            setup_review: None,
+            extension_result: None,
             server_plugins_loading: false,
             show_plugins_drawer: false,
             show_connection_panel: false,

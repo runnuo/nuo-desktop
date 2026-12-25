@@ -114,9 +114,9 @@ impl BackendManager {
     }
 
     /// Execute ADR-0011 session-free `ControlRequest::QueryPluginInventory`.
-    pub async fn query_plugin_inventory(&self) -> Result<Vec<PluginSummary>, String> {
+    pub async fn query_plugin_inventory(&self) -> Result<PluginInventory, String> {
         if self.local.is_some() {
-            return Ok(Vec::new());
+            return Ok(PluginInventory::default());
         }
         let payload = self
             .send_control(ControlRequest::QueryPluginInventory)
@@ -124,7 +124,18 @@ impl BackendManager {
             .ok_or_else(|| "QueryPluginInventory returned empty payload".to_string())?;
         let inventory: PluginInventory = serde_json::from_str(&payload)
             .map_err(|err| format!("invalid PluginInventory JSON: {err}"))?;
-        Ok(PluginSummary::from_inventory(&inventory))
+        Ok(inventory)
+    }
+
+    async fn extension_reply<T: serde::de::DeserializeOwned>(
+        &self,
+        request: ControlRequest,
+    ) -> Result<T, String> {
+        let payload = self
+            .send_control(request)
+            .await?
+            .ok_or("empty extension response")?;
+        serde_json::from_str(&payload).map_err(|_| "invalid extension response".into())
     }
 
     /// Execute an ADR-0011 session-free plugin lifecycle control verb.

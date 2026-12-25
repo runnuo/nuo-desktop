@@ -492,7 +492,72 @@ mod tests {
             .connect(StartupMode::LocalDaemon, None, wake.clone())
             .await
             .unwrap();
-        manager.query_plugin_inventory().await.unwrap();
+        let inventory = manager.query_plugin_inventory().await.unwrap();
+        use nuo_protocol::plugin::bundle::{Binding, UiView};
+        let local: Vec<Binding> = manager
+            .extension_reply(ControlRequest::ListExtensionActions)
+            .await
+            .unwrap();
+        use nuo_protocol::plugin::management::{Change, ChangeReview, WorkflowChange};
+        let view_plan = |id: &str| ControlRequest::ManageWorkflow {
+            request: WorkflowChange {
+                schedule: id.into(),
+                operation: Change::View,
+                values: Default::default(),
+                confirm: None,
+            },
+        };
+        let check = std::env::var("NUO_TEST_EXTENSION_PLAN").ok();
+        if let Some(id) = &check {
+            let current: ChangeReview = manager.extension_reply(view_plan(id)).await.unwrap();
+            assert!(current.current.contains("wire-session") && current.confirm.is_none());
+            let b = local.iter().find(|b| &b.schedule == id).unwrap();
+            assert!(
+                b.runtime
+                    .as_ref()
+                    .and_then(|r| r.readiness.as_ref())
+                    .is_some()
+            );
+            if b.revision.manifest.setup_trigger().is_some() {
+                use nuo_protocol::plugin::{
+                    readiness::ParentCheck,
+                    setup::{SetupReview, WorkflowSetup},
+                };
+                let installed = inventory
+                    .bundles
+                    .iter()
+                    .find(|r| r.digest == b.revision.digest)
+                    .unwrap();
+                let values = installed.input_defaults.clone();
+                assert_eq!(
+                    values.len(),
+                    nuo_protocol::plugin::inputs::fields(&installed.manifest.inputs, &values).len()
+                );
+                let blocked: SetupReview = manager
+                    .extension_reply(ControlRequest::SetupWorkflow {
+                        request: WorkflowSetup {
+                            values,
+                            digest: b.revision.digest.clone(),
+                            schedule: "desktop-preview".into(),
+                            session: "wire-session".into(),
+                            prompt: None,
+                            confirm: None,
+                        },
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(blocked.readiness.parent, ParentCheck::Missing);
+                assert!(blocked.confirm.is_none() && !blocked.applied);
+            }
+            let action = b.available().find(|a| a.id == "status").unwrap();
+            let view: UiView = manager
+                .extension_reply(ControlRequest::InvokeExtension {
+                    invocation: b.invocation(action, None),
+                })
+                .await
+                .unwrap();
+            assert!(view.fallback.contains(id));
+        }
         manager
             .connect(StartupMode::Remote { url, token }, None, wake)
             .await
@@ -500,7 +565,59 @@ mod tests {
         manager.list_threads().await.unwrap();
         assert!(
             manager
+                .extension_reply::<ChangeReview>(view_plan("wire-review"))
+                .await
+                .unwrap_err()
+                .contains("owner_ipc_required")
+        );
+        if let Some(id) = check {
+            let shared: Vec<Binding> = manager
+                .extension_reply(ControlRequest::ListExtensionActions)
+                .await
+                .unwrap();
+            let b = shared.iter().find(|b| b.schedule == id).unwrap();
+            assert!(b.runtime.is_none());
+            assert!(b.revision.input_defaults.is_empty() && b.revision.manifest.inputs.is_empty());
+            assert!(!b.can_trigger);
+            let actions = b.available().collect::<Vec<_>>();
+            assert_eq!(actions.len(), 1);
+            let mut invocation = b.invocation(actions[0], None);
+            let view: UiView = manager
+                .extension_reply(ControlRequest::InvokeExtension {
+                    invocation: invocation.clone(),
+                })
+                .await
+                .unwrap();
+            assert!(view.fallback.contains(&id));
+            invocation.action = "report".into();
+            assert!(
+                manager
+                    .extension_reply::<UiView>(ControlRequest::InvokeExtension { invocation })
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            manager
                 .query_plugin_inventory()
+                .await
+                .unwrap_err()
+                .contains("owner_ipc_required")
+        );
+        assert!(
+            manager
+                .extension_reply::<nuo_protocol::plugin::setup::SetupReview>(
+                    ControlRequest::SetupWorkflow {
+                        request: nuo_protocol::plugin::setup::WorkflowSetup {
+                            values: Default::default(),
+                            digest: "invalid".into(),
+                            schedule: "audit".into(),
+                            session: "parent".into(),
+                            prompt: None,
+                            confirm: None
+                        }
+                    }
+                )
                 .await
                 .unwrap_err()
                 .contains("owner_ipc_required")

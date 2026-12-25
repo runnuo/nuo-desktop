@@ -470,6 +470,7 @@ fn render_plugins(
                         nuo_protocol::PluginAdmission::Pending
                             | nuo_protocol::PluginAdmission::DigestChanged
                             | nuo_protocol::PluginAdmission::Revoked
+                            | nuo_protocol::PluginAdmission::Expired
                     ) && f
                         .action("Approve")
                         .id("inspector_plugin_approve")

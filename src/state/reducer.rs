@@ -74,6 +74,18 @@ fn switch_editor(state: &mut AppState, next: Option<&str>) {
 }
 
 fn reset_backend(state: &mut AppState) {
+    state.setup_values.clear();
+    state.setup_digest = None;
+    state.setup_review = None;
+    state.setup_id.set("");
+    state.setup_prompt.set("");
+    state.workflow_id.set("");
+    state.workflow_review = None;
+    state.workflow_values.clear();
+    state.distributions.clear();
+    state.revisions.clear();
+    state.bindings.clear();
+    state.extension_result = None;
     state.threads.clear();
     state.pending_delete = None;
     state.drafts.clear();
@@ -122,12 +134,12 @@ fn open_local_slash(state: &mut AppState, word: &str, args: &str) -> Option<Vec<
         "queue" => ShellCommand::SelectInspector(InspectorTab::Queue),
         "tasks" | "todos" => ShellCommand::SelectInspector(InspectorTab::Todos),
         "help" => ShellCommand::OpenSettings,
-        "role" => {
+        "agent" | "role" => {
             let role = args.trim();
             state.selected_role = (!role.is_empty()).then(|| role.to_string());
             state.status_message = Some(match &state.selected_role {
-                Some(id) => format!("New thread role set to '{id}'"),
-                None => "New thread role set to default (plain)".to_string(),
+                Some(id) => format!("New thread agent set to '{id}'"),
+                None => "New thread agent set to default (plain)".to_string(),
             });
             return Some(vec![save_config(state)]);
         }
@@ -181,8 +193,60 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
             state.toast("Disconnected", ToastLevel::Warning);
             Vec::new()
         }
+        UiEvent::ExtensionsLoaded(distributions, revisions, bindings) => {
+            state.workflow_review = None;
+            state.workflow_values.clear();
+            state.distributions = distributions;
+            state.setup_review = None;
+            state.revisions = revisions;
+            state.bindings = bindings;
+            state.extension_result = None;
+            vec![]
+        }
+        UiEvent::ChangeReviewed(review) => {
+            state.server_plugins_loading = false;
+            state.workflow_values.clear();
+            state.workflow_review = None;
+            if review.applied {
+                state.toast(
+                    format!(
+                        "{:?} applied to {}",
+                        review.request.operation, review.request.schedule
+                    ),
+                    ToastLevel::Success,
+                );
+                vec![BackendCmd::RefreshPlugins]
+            } else {
+                state.workflow_review = Some(review);
+                vec![]
+            }
+        }
+        UiEvent::WorkflowReviewed(review) => {
+            state.server_plugins_loading = false;
+            if review.applied {
+                state.setup_values.clear();
+                state.setup_digest = None;
+                state.setup_review = None;
+                state.toast(
+                    format!(
+                        "Created {}. Check readiness before running.",
+                        review.request.schedule
+                    ),
+                    ToastLevel::Success,
+                );
+                vec![BackendCmd::RefreshPlugins]
+            } else {
+                state.setup_review = Some(review);
+                vec![]
+            }
+        }
+        UiEvent::ExtensionResult(view) => {
+            state.server_plugins_loading = false;
+            state.extension_result = Some(view);
+            vec![]
+        }
         UiEvent::PluginInventoryLoaded(entries) => {
-            let count = entries.len();
+            let count = entries.len() + state.distributions.len() + state.revisions.len();
             state.server_plugins = entries;
             state.server_plugins_loading = false;
             state.status_message = Some(format!("Loaded {count} server plugin(s)"));
@@ -193,7 +257,7 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
             state.server_plugins_loading = false;
             state.status_message = Some(summary.clone());
             state.toast(summary, ToastLevel::Success);
-            Vec::new()
+            vec![BackendCmd::RefreshPlugins]
         }
         UiEvent::ThreadsLoaded(mut threads) => {
             threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
@@ -426,6 +490,90 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
                 token: clean_token,
             })]
         }
+        UserAction::ManageWorkflow(request) => {
+            if state.server_plugins_loading
+                || state.active_kind() != Some(crate::state::ActiveBackendKind::LocalDaemon)
+            {
+                return vec![];
+            }
+            if request.confirm.is_some()
+                && !state.workflow_review.as_ref().is_some_and(|review| {
+                    let mut expected = review.request.clone();
+                    expected.confirm.clone_from(&review.confirm);
+                    request == expected
+                })
+            {
+                return vec![];
+            }
+            // Keep the editable form on validation errors. Retire a confirmation
+            // immediately because the server may apply it even if the reply is lost.
+            if request.confirm.is_some() {
+                state.workflow_review = None;
+            }
+            state.server_plugins_loading = true;
+            vec![BackendCmd::ManageWorkflow(request)]
+        }
+        UserAction::SetupWorkflow(request) => {
+            if state.server_plugins_loading
+                || state.active_kind() != Some(crate::state::ActiveBackendKind::LocalDaemon)
+                || state.session.thread_id.as_ref() != Some(&request.session)
+                || state.setup_digest.as_ref() != Some(&request.digest)
+                || !state
+                    .revisions
+                    .iter()
+                    .any(|r| r.digest == request.digest && r.manifest.setup_trigger().is_some())
+            {
+                return vec![];
+            }
+            if request.confirm.is_some()
+                && !state.setup_review.as_ref().is_some_and(|r| {
+                    let mut expected = r.request.clone();
+                    expected.confirm.clone_from(&r.confirm);
+                    request == expected
+                })
+            {
+                return vec![];
+            }
+            state.setup_review = None;
+            state.server_plugins_loading = true;
+            vec![BackendCmd::SetupWorkflow(request)]
+        }
+        UserAction::InvokeExtension(invocation) => {
+            if state.server_plugins_loading {
+                return vec![];
+            }
+            let Some(binding) = state.bindings.iter_mut().find(|b| {
+                b.schedule == invocation.schedule && b.revision.digest == invocation.digest
+            }) else {
+                return vec![];
+            };
+            let Some(operation) = binding
+                .available()
+                .find(|a| a.id == invocation.action)
+                .map(|a| a.operation)
+            else {
+                return vec![];
+            };
+            let trigger = operation == nuo_protocol::plugin::bundle::Operation::Trigger;
+            if trigger != invocation.event_id.is_some() {
+                return vec![];
+            }
+            if trigger {
+                if binding
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|r| r.signal_pending == Some(true))
+                {
+                    return vec![];
+                }
+                // Each click creates a distinct event. Require a fresh snapshot
+                // even if the reply is lost after the server accepted it.
+                binding.can_trigger = false;
+            }
+            state.server_plugins_loading = true;
+            state.extension_result = None;
+            vec![BackendCmd::InvokeExtension(invocation)]
+        }
         UserAction::RefreshPlugins => {
             if matches!(state.connection, ConnectionState::Ready { .. }) {
                 state.server_plugins_loading = true;
@@ -445,6 +593,14 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
         UserAction::ReloadPlugins(kind) => {
             state.server_plugins_loading = true;
             vec![BackendCmd::ReloadPlugins(kind)]
+        }
+        UserAction::ActivateMember { digest, group, id } => {
+            state.server_plugins_loading = true;
+            vec![BackendCmd::ActivateMember { digest, group, id }]
+        }
+        UserAction::RemoveDistribution(digest) => {
+            state.server_plugins_loading = true;
+            vec![BackendCmd::RemoveDistribution(digest)]
         }
         UserAction::InstallPlugin { source } => {
             if source.trim().is_empty() {
@@ -692,8 +848,8 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
         UserAction::SelectRole(role) => {
             state.selected_role = role.clone();
             state.status_message = Some(match role {
-                Some(id) => format!("New thread role set to '{id}'"),
-                None => "New thread role set to default (plain)".to_string(),
+                Some(id) => format!("New thread agent set to '{id}'"),
+                None => "New thread agent set to default (plain)".to_string(),
             });
             vec![save_config(state)]
         }
@@ -1183,6 +1339,114 @@ mod tests {
             endpoint: "test".into(),
         };
         state
+    }
+
+    #[test]
+    fn management_is_local_and_requires_a_review_before_confirmation() {
+        use nuo_protocol::plugin::management::{Change, WorkflowChange};
+        let mut request = WorkflowChange {
+            schedule: "survey".into(),
+            operation: Change::Pause,
+            values: Default::default(),
+            confirm: None,
+        };
+        let action = UserAction::ManageWorkflow(request.clone());
+        let mut remote = ready_state(ActiveBackendKind::Remote);
+        assert!(apply_action(&mut remote, action.clone()).is_empty());
+        let mut local = ready_state(ActiveBackendKind::LocalDaemon);
+        request.confirm = Some("unreviewed".into());
+        assert!(apply_action(&mut local, UserAction::ManageWorkflow(request.clone())).is_empty());
+        request.confirm = None;
+        assert_eq!(
+            apply_action(&mut local, action.clone()),
+            vec![BackendCmd::ManageWorkflow(request)]
+        );
+        assert!(apply_action(&mut local, action).is_empty());
+        local.workflow_id.set("survey");
+        reset_backend(&mut local);
+        assert!(local.workflow_id.as_str().is_empty());
+    }
+
+    #[test]
+    fn setup_requires_local_backend_matching_thread_and_review() {
+        use nuo_protocol::plugin::setup::WorkflowSetup;
+        let mut state = ready_state(ActiveBackendKind::Remote);
+        let revision:nuo_protocol::plugin::bundle::Revision=serde_json::from_value(serde_json::json!({
+            "digest":"a".repeat(64),"manifest":{"id":"demo","name":"Demo","version":"1","preset":true,
+            "schema_version":1,"orchestration":{"abi":2,"roles":["reader"],"state_version":1},
+            "actions":[{"id":"start","operation":"trigger","title":"Start"}]}
+        })).unwrap();
+        let mut request = WorkflowSetup {
+            values: Default::default(),
+            digest: revision.digest.clone(),
+            schedule: "survey".into(),
+            session: "thread".into(),
+            prompt: None,
+            confirm: None,
+        };
+        state.setup_digest = Some(revision.digest.clone());
+        state.revisions.push(revision);
+        state.session.thread_id = Some(request.session.clone());
+        let preview = UserAction::SetupWorkflow(request.clone());
+        assert!(apply_action(&mut state, preview.clone()).is_empty());
+        state.connection = ConnectionState::Ready {
+            kind: ActiveBackendKind::LocalDaemon,
+            endpoint: "local".into(),
+        };
+        request.confirm = Some("unseen".into());
+        assert!(apply_action(&mut state, UserAction::SetupWorkflow(request.clone())).is_empty());
+        request.confirm = None;
+        state.session.thread_id = None;
+        assert!(apply_action(&mut state, preview.clone()).is_empty());
+        state.session.thread_id = Some(request.session.clone());
+        assert_eq!(
+            apply_action(&mut state, preview.clone()),
+            vec![BackendCmd::SetupWorkflow(request)]
+        );
+        assert!(apply_action(&mut state, preview).is_empty());
+        reset_backend(&mut state);
+        assert!(state.setup_digest.is_none());
+    }
+
+    #[test]
+    fn extensions_follow_the_backend_and_require_a_current_binding() {
+        let mut state = ready_state(ActiveBackendKind::Remote);
+        let binding:nuo_protocol::plugin::bundle::Binding=serde_json::from_value(serde_json::json!({
+            "schedule":"daily","can_trigger":false,
+            "revision":{"digest":"a".repeat(64),"manifest":{"id":"demo","name":"Demo","version":"1",
+            "schema_version":1,"orchestration":{"abi":2,"roles":["reader"],"state_version":1},
+            "actions":[{"id":"read","operation":"status","title":"Read"},{"id":"start","operation":"trigger","title":"Start"}]}}
+        })).unwrap();
+        let read = binding.invocation(&binding.revision.manifest.actions[0], None);
+        let start = binding.invocation(&binding.revision.manifest.actions[1], Some("once".into()));
+        apply_event(
+            &mut state,
+            UiEvent::ExtensionsLoaded(vec![], vec![binding.revision.clone()], vec![binding]),
+        );
+        assert!(apply_action(&mut state, UserAction::InvokeExtension(start.clone())).is_empty());
+        assert_eq!(
+            apply_action(&mut state, UserAction::InvokeExtension(read.clone())),
+            vec![BackendCmd::InvokeExtension(read.clone())]
+        );
+        assert!(apply_action(&mut state, UserAction::InvokeExtension(read.clone())).is_empty());
+        apply_event(
+            &mut state,
+            UiEvent::ExtensionResult(nuo_protocol::plugin::bundle::text_view("ready".into())),
+        );
+        assert_eq!(state.extension_result.as_ref().unwrap().fallback, "ready");
+        state.bindings[0].can_trigger = true;
+        assert_eq!(
+            apply_action(&mut state, UserAction::InvokeExtension(start.clone())),
+            vec![BackendCmd::InvokeExtension(start.clone())]
+        );
+        apply_event(
+            &mut state,
+            UiEvent::ExtensionResult(nuo_protocol::plugin::bundle::text_view("requested".into())),
+        );
+        assert!(apply_action(&mut state, UserAction::InvokeExtension(start)).is_empty());
+        apply_event(&mut state, UiEvent::Disconnected);
+        assert!(state.extension_result.is_none() && state.bindings.is_empty());
+        assert!(apply_action(&mut state, UserAction::InvokeExtension(read)).is_empty());
     }
 
     #[test]

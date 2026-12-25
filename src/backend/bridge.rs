@@ -8,7 +8,8 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::backend::{BackendManager, WakeFn, send_and_wake as emit};
-use crate::state::{BackendCmd, UiEvent};
+use crate::state::{BackendCmd, PluginSummary, UiEvent};
+use nuo_protocol::ControlRequest;
 
 /// The Tokio -> main-thread event queue.
 ///
@@ -94,8 +95,101 @@ impl BackendBridge {
                             Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake).await,
                         }
                     }
+                    BackendCmd::ManageWorkflow(request) => {
+                        let event = if manager.active_kind
+                            != Some(crate::state::ActiveBackendKind::LocalDaemon)
+                        {
+                            UiEvent::BackendError("Workflow management requires local IPC".into())
+                        } else {
+                            match manager
+                                .extension_reply(ControlRequest::ManageWorkflow { request })
+                                .await
+                            {
+                                Ok(review) => UiEvent::ChangeReviewed(Box::new(review)),
+                                Err(err) => UiEvent::BackendError(err),
+                            }
+                        };
+                        emit(&event_tx, event, &on_wake).await;
+                    }
+                    BackendCmd::SetupWorkflow(request) => {
+                        let event = if manager.active_kind
+                            != Some(crate::state::ActiveBackendKind::LocalDaemon)
+                        {
+                            UiEvent::BackendError("Workflow setup requires local IPC".into())
+                        } else {
+                            match manager
+                                .extension_reply(ControlRequest::SetupWorkflow { request })
+                                .await
+                            {
+                                Ok(review) => UiEvent::WorkflowReviewed(Box::new(review)),
+                                Err(err) => UiEvent::BackendError(err),
+                            }
+                        };
+                        emit(&event_tx, event, &on_wake).await;
+                    }
+                    BackendCmd::InvokeExtension(invocation) => {
+                        let event = match manager
+                            .extension_reply(ControlRequest::InvokeExtension { invocation })
+                            .await
+                        {
+                            Ok(view) => UiEvent::ExtensionResult(view),
+                            Err(err) => UiEvent::BackendError(err),
+                        };
+                        emit(&event_tx, event, &on_wake).await;
+                    }
+                    BackendCmd::RefreshPlugins
+                        if manager.active_kind == Some(crate::state::ActiveBackendKind::Remote) =>
+                    {
+                        let result: Result<Vec<nuo_protocol::plugin::bundle::Binding>, _> = manager
+                            .extension_reply(ControlRequest::ListExtensionActions)
+                            .await;
+                        match result {
+                            Ok(bindings) => {
+                                let mut revisions = Vec::new();
+                                for binding in &bindings {
+                                    if !revisions.contains(&binding.revision) {
+                                        revisions.push(binding.revision.clone())
+                                    }
+                                }
+                                emit(
+                                    &event_tx,
+                                    UiEvent::ExtensionsLoaded(vec![], revisions, bindings),
+                                    &on_wake,
+                                )
+                                .await;
+                                emit(&event_tx, UiEvent::PluginInventoryLoaded(vec![]), &on_wake)
+                                    .await;
+                            }
+                            Err(e) => emit(&event_tx, UiEvent::BackendError(e), &on_wake).await,
+                        }
+                    }
                     BackendCmd::RefreshPlugins => match manager.query_plugin_inventory().await {
-                        Ok(entries) => {
+                        Ok(inventory) => {
+                            let entries = PluginSummary::from_inventory(&inventory);
+                            let bindings = if inventory.bundles.is_empty() {
+                                vec![]
+                            } else {
+                                match manager
+                                    .extension_reply(ControlRequest::ListExtensionActions)
+                                    .await
+                                {
+                                    Ok(items) => items,
+                                    Err(e) => {
+                                        emit(&event_tx, UiEvent::BackendError(e), &on_wake).await;
+                                        vec![]
+                                    }
+                                }
+                            };
+                            emit(
+                                &event_tx,
+                                UiEvent::ExtensionsLoaded(
+                                    inventory.extensions,
+                                    inventory.bundles,
+                                    bindings,
+                                ),
+                                &on_wake,
+                            )
+                            .await;
                             emit(&event_tx, UiEvent::PluginInventoryLoaded(entries), &on_wake)
                                 .await;
                         }
@@ -138,6 +232,25 @@ impl BackendBridge {
                         }
                         Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake).await,
                     },
+                    action @ (BackendCmd::ActivateMember { .. }
+                    | BackendCmd::RemoveDistribution(_)) => {
+                        let request = match action {
+                            BackendCmd::ActivateMember { digest, group, id } => {
+                                ControlRequest::ActivateExtensionMember { digest, group, id }
+                            }
+                            BackendCmd::RemoveDistribution(digest) => {
+                                ControlRequest::RemovePluginRevision { digest }
+                            }
+                            _ => continue,
+                        };
+                        let event = match manager.run_plugin_action(request).await {
+                            Ok((summary, plugins)) => {
+                                UiEvent::PluginActionCompleted { summary, plugins }
+                            }
+                            Err(e) => UiEvent::BackendError(e),
+                        };
+                        emit(&event_tx, event, &on_wake).await;
+                    }
                     BackendCmd::InstallPlugin { source } => {
                         match manager.install_plugin(source).await {
                             Ok((summary, plugins)) => {
