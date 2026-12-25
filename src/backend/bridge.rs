@@ -111,6 +111,22 @@ impl BackendBridge {
                         };
                         emit(&event_tx, event, &on_wake).await;
                     }
+                    BackendCmd::QueryWorkflowHistory(request) => {
+                        let event = if manager.active_kind
+                            != Some(crate::state::ActiveBackendKind::LocalDaemon)
+                        {
+                            UiEvent::BackendError("Workflow history requires local IPC".into())
+                        } else {
+                            match manager
+                                .extension_reply(ControlRequest::QueryWorkflowHistory { request })
+                                .await
+                            {
+                                Ok(response) => UiEvent::WorkflowHistoryLoaded(Box::new(response)),
+                                Err(err) => UiEvent::BackendError(err),
+                            }
+                        };
+                        emit(&event_tx, event, &on_wake).await;
+                    }
                     BackendCmd::SetupWorkflow(request) => {
                         let event = if manager.active_kind
                             != Some(crate::state::ActiveBackendKind::LocalDaemon)

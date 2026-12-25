@@ -141,6 +141,7 @@ pub enum UiEvent {
         Vec<nuo_protocol::plugin::bundle::Binding>,
     ),
     ChangeReviewed(Box<nuo_protocol::plugin::management::ChangeReview>),
+    WorkflowHistoryLoaded(Box<nuo_protocol::plugin::history::HistoryResponse>),
     WorkflowReviewed(Box<nuo_protocol::plugin::setup::SetupReview>),
     ExtensionResult(nuo_ui_view::UiView),
     PluginActionCompleted {
@@ -255,6 +256,7 @@ pub enum UserAction {
     },
     RefreshPlugins,
     ManageWorkflow(nuo_protocol::plugin::management::WorkflowChange),
+    QueryWorkflowHistory(nuo_protocol::plugin::history::HistoryQuery),
     SetupWorkflow(nuo_protocol::plugin::setup::WorkflowSetup),
     InvokeExtension(nuo_protocol::plugin::bundle::Invocation),
     ApprovePlugin {
@@ -388,6 +390,7 @@ pub enum BackendCmd {
     Connect(StartupMode),
     RefreshPlugins,
     ManageWorkflow(nuo_protocol::plugin::management::WorkflowChange),
+    QueryWorkflowHistory(nuo_protocol::plugin::history::HistoryQuery),
     SetupWorkflow(nuo_protocol::plugin::setup::WorkflowSetup),
     InvokeExtension(nuo_protocol::plugin::bundle::Invocation),
     ApprovePlugin {
@@ -676,6 +679,7 @@ pub struct AppState {
     pub setup_values: std::collections::BTreeMap<String, TextBuf>,
     pub workflow_id: TextBuf,
     pub workflow_review: Option<Box<nuo_protocol::plugin::management::ChangeReview>>,
+    pub workflow_history: Option<Box<nuo_protocol::plugin::history::HistoryResponse>>,
     pub workflow_values: std::collections::BTreeMap<String, TextBuf>,
     pub setup_digest: Option<String>,
     pub setup_id: TextBuf,
@@ -830,6 +834,7 @@ impl AppState {
             setup_values: Default::default(),
             workflow_id: TextBuf::new(48, ""),
             workflow_review: None,
+            workflow_history: None,
             workflow_values: Default::default(),
             setup_digest: None,
             setup_id: TextBuf::new(128, ""),

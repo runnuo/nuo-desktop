@@ -1812,10 +1812,14 @@ fn workflow_management(f: &mut Frame<'_>, state: &mut AppState, actions: &mut Ve
         .clicked
     {
         state.workflow_review = None;
+        state.workflow_history = None;
         state.workflow_values.clear();
         return;
     }
-    if review.history.iter().any(|run| run.structured.is_some()) {
+    if review.history.iter().any(|run| run.structured.is_some())
+        || review.latest_diff.is_some()
+        || review.retention.is_some()
+    {
         f.text(&format!(
             "{} · {}",
             review.request.schedule,
@@ -1832,7 +1836,143 @@ fn workflow_management(f: &mut Frame<'_>, state: &mut AppState, actions: &mut Ve
                 .wrap(true)
                 .show();
         }
-        for run in &review.history {
+        if let Some(retention) = &review.retention {
+            f.text(&retention.summary())
+                .size(text::SMALL)
+                .color(p.muted)
+                .wrap(true)
+                .show();
+        }
+        if let Some(diff) = &review.latest_diff {
+            let diff_view = diff.to_ui_view(&review.request.schedule);
+            super::view_renderer::render(
+                f,
+                &format!(
+                    "workflow-diff-{}-{}-{}",
+                    review.request.schedule, diff.from_cycle, diff.to_cycle
+                ),
+                &diff_view,
+                super::view_renderer::ViewContext {
+                    state: &state.session.ui_view_state,
+                    plugins: &state.desktop_plugins,
+                },
+                560.0,
+                actions,
+            );
+        }
+        if review.confirm.is_none() {
+            use nuo_protocol::plugin::history::{ExportFormat, HistoryOperation, HistoryQuery};
+            f.row().gap(6.0).items_center().show(|f| {
+                if f.action("Load full history")
+                    .id("workflow_load_history")
+                    .subtle()
+                    .height(24.0)
+                    .show()
+                    .clicked
+                {
+                    actions.push(UserAction::QueryWorkflowHistory(HistoryQuery {
+                        schedule: review.request.schedule.clone(),
+                        operation: HistoryOperation::Search {
+                            key: None,
+                            status: None,
+                            from_cycle: None,
+                            to_cycle: None,
+                            limit: Some(50),
+                        },
+                    }));
+                }
+                if f.action("Export Markdown")
+                    .id("workflow_export_md")
+                    .subtle()
+                    .height(24.0)
+                    .show()
+                    .clicked
+                {
+                    actions.push(UserAction::QueryWorkflowHistory(HistoryQuery {
+                        schedule: review.request.schedule.clone(),
+                        operation: HistoryOperation::Export {
+                            format: ExportFormat::Markdown,
+                            cycle: None,
+                            from_cycle: None,
+                            to_cycle: None,
+                        },
+                    }));
+                }
+                if f.action("Export JSON")
+                    .id("workflow_export_json")
+                    .subtle()
+                    .height(24.0)
+                    .show()
+                    .clicked
+                {
+                    actions.push(UserAction::QueryWorkflowHistory(HistoryQuery {
+                        schedule: review.request.schedule.clone(),
+                        operation: HistoryOperation::Export {
+                            format: ExportFormat::Json,
+                            cycle: None,
+                            from_cycle: None,
+                            to_cycle: None,
+                        },
+                    }));
+                }
+            });
+        }
+        if let Some(hist) = state
+            .workflow_history
+            .as_ref()
+            .filter(|h| h.schedule == review.request.schedule)
+            .cloned()
+        {
+            if let Some(export) = &hist.export {
+                f.text(&format!(
+                    "Filtered export ready ({:?}) · {} cycles · redacted: {}",
+                    export.format,
+                    export.cycles.len(),
+                    export.redacted.join(", ")
+                ))
+                .size(text::SMALL)
+                .color(p.accent)
+                .wrap(true)
+                .show();
+                let ext = match export.format {
+                    nuo_protocol::plugin::history::ExportFormat::Markdown => "md",
+                    nuo_protocol::plugin::history::ExportFormat::Json => "json",
+                };
+                if f.action("Save export…")
+                    .id("workflow_save_export")
+                    .height(26.0)
+                    .show()
+                    .clicked
+                    && let Ok(path) = optics_window::pick_save_path(
+                        Some("Save Workflow Evidence Export"),
+                        Some(&format!("{}-evidence.{ext}", review.request.schedule)),
+                    )
+                {
+                    actions.push(UserAction::ExportTranscriptTo {
+                        path,
+                        content: export.content.clone(),
+                    });
+                }
+            }
+            if hist.runs.len() > review.history.len() {
+                f.text(&format!(
+                    "Loaded {} retained runs (including {} archived)",
+                    hist.runs.len(),
+                    hist.retention.archived_count
+                ))
+                .size(text::SMALL)
+                .color(p.muted)
+                .wrap(true)
+                .show();
+            }
+        }
+        let runs_to_show = state
+            .workflow_history
+            .as_ref()
+            .filter(|h| h.schedule == review.request.schedule && !h.runs.is_empty())
+            .map(|h| h.runs.clone())
+            .unwrap_or_else(|| review.history.clone());
+        for run in &runs_to_show {
             f.text(&format!(
                 "Run {} · {} · {:?} · {} changes",
                 run.attempt,

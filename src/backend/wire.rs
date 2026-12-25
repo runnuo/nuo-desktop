@@ -570,6 +570,26 @@ mod tests {
                 .unwrap_err()
                 .contains("owner_ipc_required")
         );
+        assert!(
+            manager
+                .extension_reply::<nuo_protocol::plugin::history::HistoryResponse>(
+                    ControlRequest::QueryWorkflowHistory {
+                        request: nuo_protocol::plugin::history::HistoryQuery {
+                            schedule: "wire-review".into(),
+                            operation: nuo_protocol::plugin::history::HistoryOperation::Search {
+                                key: None,
+                                status: None,
+                                from_cycle: None,
+                                to_cycle: None,
+                                limit: Some(10),
+                            },
+                        }
+                    }
+                )
+                .await
+                .unwrap_err()
+                .contains("owner_ipc_required")
+        );
         if let Some(id) = check {
             let shared: Vec<Binding> = manager
                 .extension_reply(ControlRequest::ListExtensionActions)

@@ -81,6 +81,7 @@ fn reset_backend(state: &mut AppState) {
     state.setup_prompt.set("");
     state.workflow_id.set("");
     state.workflow_review = None;
+    state.workflow_history = None;
     state.workflow_values.clear();
     state.distributions.clear();
     state.revisions.clear();
@@ -195,6 +196,7 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
         }
         UiEvent::ExtensionsLoaded(distributions, revisions, bindings) => {
             state.workflow_review = None;
+            state.workflow_history = None;
             state.workflow_values.clear();
             state.distributions = distributions;
             state.setup_review = None;
@@ -207,6 +209,7 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
             state.server_plugins_loading = false;
             state.workflow_values.clear();
             state.workflow_review = None;
+            state.workflow_history = None;
             if review.applied {
                 state.toast(
                     format!(
@@ -220,6 +223,17 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
                 state.workflow_review = Some(review);
                 vec![]
             }
+        }
+        UiEvent::WorkflowHistoryLoaded(response) => {
+            state.server_plugins_loading = false;
+            if let Some(export) = &response.export {
+                state.toast(
+                    format!("Filtered export ready ({} cycles)", export.cycles.len()),
+                    ToastLevel::Success,
+                );
+            }
+            state.workflow_history = Some(response);
+            vec![]
         }
         UiEvent::WorkflowReviewed(review) => {
             state.server_plugins_loading = false;
@@ -512,6 +526,15 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
             }
             state.server_plugins_loading = true;
             vec![BackendCmd::ManageWorkflow(request)]
+        }
+        UserAction::QueryWorkflowHistory(request) => {
+            if state.server_plugins_loading
+                || state.active_kind() != Some(crate::state::ActiveBackendKind::LocalDaemon)
+            {
+                return vec![];
+            }
+            state.server_plugins_loading = true;
+            vec![BackendCmd::QueryWorkflowHistory(request)]
         }
         UserAction::SetupWorkflow(request) => {
             if state.server_plugins_loading
@@ -1365,6 +1388,30 @@ mod tests {
         local.workflow_id.set("survey");
         reset_backend(&mut local);
         assert!(local.workflow_id.as_str().is_empty());
+    }
+
+    #[test]
+    fn workflow_history_query_is_local_only_and_clears_on_reset() {
+        use nuo_protocol::plugin::history::{HistoryOperation, HistoryQuery};
+        let query = HistoryQuery {
+            schedule: "survey".into(),
+            operation: HistoryOperation::Diff {
+                from_cycle: None,
+                to_cycle: None,
+            },
+        };
+        let action = UserAction::QueryWorkflowHistory(query.clone());
+        let mut remote = ready_state(ActiveBackendKind::Remote);
+        assert!(apply_action(&mut remote, action.clone()).is_empty());
+
+        let mut local = ready_state(ActiveBackendKind::LocalDaemon);
+        assert_eq!(
+            apply_action(&mut local, action.clone()),
+            vec![BackendCmd::QueryWorkflowHistory(query)]
+        );
+        assert!(apply_action(&mut local, action).is_empty());
+        reset_backend(&mut local);
+        assert!(local.workflow_history.is_none());
     }
 
     #[test]
