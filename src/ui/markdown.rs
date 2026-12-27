@@ -1,7 +1,7 @@
 //! Markdown rendering over `optics-ui` primitives with OpenCode-aligned spacing,
 //! typography, and syntax colors.
 
-use optics_ui::{Align, BorderEdges, Color, FontFamily, Frame, TextSpan};
+use optics_app::ui::{Align, BorderEdges, Color, FontFamily, Frame, TextSpan};
 
 use crate::state::UserAction;
 use crate::state::session_view::{MarkdownBlock, parse_markdown_blocks};
@@ -212,7 +212,7 @@ pub fn render_markdown(f: &mut Frame<'_>, text: &str, width: f32, actions: &mut 
                 MarkdownBlock::BlockQuote(quote) => {
                     f.column()
                         .cross(Align::Stretch)
-                        .padding(optics_ui::Insets::trbl(2.0, 0.0, 2.0, 12.0))
+                        .padding(optics_app::ui::Insets::trbl(2.0, 0.0, 2.0, 12.0))
                         .border(p.border)
                         .border_width(2.0)
                         .border_edges(BorderEdges::LEFT)
@@ -304,7 +304,7 @@ fn render_code_block(
         .border(p.border_muted)
         .border_width(1.0)
         .corner_radii(metric::RADIUS_LG)
-        .padding(optics_ui::Insets::trbl(8.0, 10.0, 10.0, 10.0))
+        .padding(optics_app::ui::Insets::trbl(8.0, 10.0, 10.0, 10.0))
         .show(|f| {
             f.row().items_center().gap(8.0).show(|f| {
                 let tag = if lang.is_empty() { "text" } else { lang };

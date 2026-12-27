@@ -9,10 +9,10 @@ mod platform;
 mod state;
 mod ui;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
-use optics_app::{Application, Config};
+use optics_app::{Application, Config, window};
 use tracing_subscriber::EnvFilter;
 
 use crate::backend::bridge::BackendBridge;
@@ -22,31 +22,40 @@ use crate::platform::single_instance::DesktopInstanceLock;
 use crate::state::{AppState, BackendCmd, ShellCommand, StartupMode, UserAction, reducer};
 
 struct CliArgs {
+    standalone: bool,
     mode: StartupMode,
     sandbox_dir: Option<PathBuf>,
     extension: Option<Vec<String>>,
+    data: Option<Vec<String>>,
 }
 
-fn parse_args() -> Result<CliArgs, String> {
-    let mut args = std::env::args().skip(1);
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
     let mut extension = None;
-    let mut daemon = false;
+    let mut data = None;
+    let mut client = false;
+    let mut standalone = false;
     let mut connect_url: Option<String> = None;
     let mut token: Option<String> = None;
     let mut sandbox_dir: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "data" => {
+                data = Some(args.collect());
+                break;
+            }
             "extension" => {
                 extension = Some(args.collect());
                 break;
             }
-            "--daemon" => daemon = true,
-            // Explicit local/embedded mode aliases (Local is the default).
+            "--client" | "--daemon" => client = true,
+            "--standalone" => standalone = true,
+            // Legacy switches default to standalone and allow --connect to override.
             "--embedded" | "--local" | "--auto" => {}
             "--connect" => {
                 let url = args
                     .next()
+                    .filter(|url| !url.trim().is_empty() && !url.starts_with("--"))
                     .ok_or_else(|| "--connect requires a ws:// or wss:// URL".to_string())?;
                 connect_url = Some(url);
             }
@@ -68,9 +77,24 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "nuo-desktop {}\n\nUsage:\n  nuo-desktop [--sandbox-dir <dir>] [--embedded | --daemon | --connect <url> [--token <token>]]\n  nuo-desktop [--sandbox-dir <dir>] {}",
+                    "nuo-desktop {}
+
+Usage:
+  nuo-desktop [--sandbox-dir <dir>] [--standalone]
+  nuo-desktop [--sandbox-dir <dir>] --client [--connect <url> [--token <token>]]
+  nuo-desktop [--sandbox-dir <dir>] {}
+
+Data commands (standalone or --client over local IPC)
+{}
+
+  --standalone  Run the built-in agent in this process (also --embedded).
+                Without a mode flag, Desktop resumes Local plugins if enabled.
+  --client      Discover the local nuo-server over IPC (also --daemon).
+  --connect     Connect directly to a WebSocket server. Implies --client.
+                Use wss:// or loopback ws:// and supply NUO_TOKEN or --token.",
                     env!("CARGO_PKG_VERSION"),
-                    nuo_host::extensions::USAGE
+                    nuo_host::extensions::USAGE,
+                    nuo_host::data::USAGE
                 );
                 std::process::exit(0);
             }
@@ -78,18 +102,23 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
 
+    if standalone && (client || connect_url.is_some()) {
+        return Err("--standalone cannot be combined with --client, --daemon or --connect".into());
+    }
     let mode = if let Some(url) = connect_url {
         StartupMode::Remote { url, token }
-    } else if daemon {
+    } else if client {
         StartupMode::LocalDaemon
     } else {
         StartupMode::Local
     };
 
     Ok(CliArgs {
+        standalone,
         mode,
         sandbox_dir,
         extension,
+        data,
     })
 }
 
@@ -100,6 +129,9 @@ fn init_tracing() {
 
 fn shortcut_action(state: &AppState, shortcut: GlobalShortcut) -> Option<UserAction> {
     match shortcut {
+        GlobalShortcut::OpenExtensions => {
+            Some(UserAction::RunCommand(ShellCommand::OpenExtensions))
+        }
         GlobalShortcut::OpenPalette => Some(UserAction::OpenPalette),
         GlobalShortcut::NewThread => Some(UserAction::CreateThread),
         GlobalShortcut::OpenSettings => Some(UserAction::OpenSettings),
@@ -134,7 +166,7 @@ fn shortcut_action(state: &AppState, shortcut: GlobalShortcut) -> Option<UserAct
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_tracing();
 
-    let cli = parse_args().map_err(std::io::Error::other)?;
+    let cli = parse_args(std::env::args().skip(1)).map_err(std::io::Error::other)?;
 
     // Optional `--sandbox-dir` isolates `nuo-desktop`'s own XDG directories
     // (`desktop.json`, `desktop.lock`, logs) without altering `nuo-server`.
@@ -142,6 +174,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         crate::platform::paths::install_sandbox(dir);
     }
 
+    if let Some(args) = cli.data {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let output = runtime.block_on(backend::data::run(cli.mode, &args))?;
+        println!("{output}");
+        return Ok(());
+    }
     if let Some(args) = cli.extension {
         return Ok(nuo_host::extensions::manage(
             &platform::paths::get().config_dir.join("extensions"),
@@ -151,57 +191,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Enforce single desktop instance per desktop XDG directory.
     let _instance_lock = DesktopInstanceLock::acquire().map_err(std::io::Error::other)?;
-    let saved_config = DesktopConfig::load().sanitized();
+    let saved_config = DesktopConfig::load();
 
-    let mut bridge = BackendBridge::start().map_err(std::io::Error::other)?;
-    let shutdown = bridge.shutdown_handle();
+    let bridge = BackendBridge::start().map_err(std::io::Error::other)?;
 
     let sandbox_display = cli.sandbox_dir.as_ref().map(|p| p.display().to_string());
-    let mut app_state = AppState::with_config(&cli.mode, sandbox_display, saved_config.clone());
+    let mode = if saved_config.managed && !cli.standalone && cli.mode == StartupMode::Local {
+        StartupMode::Managed
+    } else {
+        cli.mode
+    };
+    let mut app_state = AppState::with_config(&mode, sandbox_display, saved_config);
     app_state.desktop_plugins = platform::plugins::DesktopPlugins::load();
-    bridge.send(BackendCmd::Connect(cli.mode));
+    bridge.send(BackendCmd::Connect(mode));
 
-    let shortcut_queue: Arc<Mutex<Vec<GlobalShortcut>>> = Arc::new(Mutex::new(Vec::new()));
-    let event_queue = Arc::clone(&shortcut_queue);
-    let build_queue = Arc::clone(&shortcut_queue);
-    let latest_config = Arc::new(Mutex::new(saved_config));
-    let stop_config = Arc::clone(&latest_config);
-    let frame_config = Arc::clone(&latest_config);
+    // Optics invokes every lifecycle hook on this thread. The pre-fold hook
+    // only queues chords, so it never needs to borrow the running workbench.
+    let desktop = RefCell::new((app_state, bridge));
+    let shortcut_queue = RefCell::new(Vec::new());
+    let mut last_frame = None;
 
     let config = Config::new("Nuo Desktop")?
         .app_id("dev.runnuo.desktop")?
         .size(1200, 780);
 
     Application::builder(config)
-        .on_event(move |ev| {
-            if let Some(shortcut) = shortcuts::classify(ev) {
-                if let Ok(mut queue) = event_queue.lock() {
-                    queue.push(shortcut);
-                }
-                false
-            } else {
-                true
-            }
+        .on_event(|ev| {
+            let Some(shortcut) = window::event::key_press(ev).and_then(shortcuts::classify) else {
+                return true;
+            };
+            shortcut_queue.borrow_mut().push(shortcut);
+            Application::request_frame();
+            false
         })
-        .on_start(|_host| {
-            optics_window::window_set_min_size(760, 520);
+        .on_start(|host| {
+            window::window_set_min_size(760, 520);
+            desktop.borrow_mut().0.listing_images.start(&host);
+            desktop.borrow_mut().0.capture_textures.start(host);
             true
         })
-        .on_stop(move |_stop| {
-            if let Ok(cfg) = stop_config.lock() {
-                let _ = cfg.save();
+        .on_stop(|_host| {
+            let (state, bridge) = &mut *desktop.borrow_mut();
+            state.listing_images.stop();
+            state.capture_textures.stop();
+            // Let pending saves finish before writing the final window state.
+            if let Err(err) = bridge.shutdown_blocking() {
+                eprintln!("Desktop backend stopped unexpectedly: {err}");
             }
-            shutdown.shutdown_blocking();
+            if let Err(err) = state.config_snapshot().save() {
+                eprintln!("{err}");
+            }
         })
-        .run(move |frame, input| {
+        .run(|frame, input| {
+            let (state, bridge) = &mut *desktop.borrow_mut();
             // 1. Claimed global shortcuts (pre-fold event filter)
-            let pending_shortcuts = build_queue
-                .lock()
-                .map(|mut queue| std::mem::take(&mut *queue))
-                .unwrap_or_default();
-            for shortcut in pending_shortcuts {
-                if let Some(action) = shortcut_action(&app_state, shortcut) {
-                    for cmd in reducer::apply_action(&mut app_state, action) {
+            for shortcut in shortcut_queue.borrow_mut().drain(..) {
+                if let Some(action) = shortcut_action(state, shortcut) {
+                    for cmd in reducer::apply_action(state, action) {
                         bridge.send(cmd);
                     }
                 }
@@ -209,23 +255,90 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // 2. Background backend events
             for event in bridge.drain_events() {
-                for cmd in reducer::apply_event(&mut app_state, event) {
+                for cmd in reducer::apply_event(state, event) {
                     bridge.send(cmd);
                 }
             }
 
             // 3. Immediate-mode UI + resulting actions
-            let actions = ui::build(&mut app_state, frame, input);
+            last_frame = Some((
+                input.display_size(),
+                state.palette.open,
+                state.threads.len(),
+            ));
+            let actions = ui::build(state, frame, input);
+            // Actions update state after this frame's scene has already been built.
+            // An idle window may have no animation or backend event to wake it.
+            // Toast lifetimes advance with frame time even when the user is idle.
+            if !actions.is_empty() || !state.toasts.is_empty() {
+                Application::request_frame();
+            }
             for action in actions {
-                for cmd in reducer::apply_action(&mut app_state, action) {
+                for cmd in reducer::apply_action(state, action) {
                     bridge.send(cmd);
                 }
             }
-
-            if let Ok(mut cfg) = frame_config.lock() {
-                *cfg = app_state.config_snapshot();
-            }
+        })
+        .map_err(|error| {
+            // Platform errors can arrive from the presenter after a frame was
+            // built. Keep the last scene's context without logging user content.
+            let context = match last_frame {
+                Some(((w, h), commands, sessions)) => {
+                    format!("last UI frame {w}x{h}, commands={commands}, sessions={sessions}")
+                }
+                None => "before the first UI frame".into(),
+            };
+            format!("Optics {} ({context}): {error}", window::version())
         })?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<CliArgs, String> {
+        parse_args(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn startup_modes_and_legacy_aliases() {
+        assert_eq!(parse(&[]).unwrap().mode, StartupMode::Local);
+        for arg in ["--standalone", "--embedded", "--local", "--auto"] {
+            assert_eq!(parse(&[arg]).unwrap().mode, StartupMode::Local);
+        }
+        for arg in ["--client", "--daemon"] {
+            assert_eq!(parse(&[arg]).unwrap().mode, StartupMode::LocalDaemon);
+        }
+        let url = "wss://example.org/nuo";
+        for args in [
+            vec!["--connect", url],
+            vec!["--client", "--connect", url],
+            vec!["--connect", url, "--client"],
+        ] {
+            assert_eq!(
+                parse(&args).unwrap().mode,
+                StartupMode::Remote {
+                    url: url.into(),
+                    token: None
+                }
+            );
+        }
+        assert_eq!(
+            parse(&["--client", "--connect", url, "--token", "test"])
+                .unwrap()
+                .mode,
+            StartupMode::Remote {
+                url: url.into(),
+                token: Some("test".into())
+            }
+        );
+        assert!(parse(&["--standalone", "--client"]).is_err());
+        assert!(parse(&["--standalone", "--connect", url]).is_err());
+        assert!(
+            parse(&["--client", "--connect", "--token", "test"])
+                .is_err_and(|e| e.contains("--connect") && !e.contains("test"))
+        );
+    }
 }

@@ -108,18 +108,19 @@ impl LocalOrchestrator {
         &mut self,
         workspace: String,
         title: Option<String>,
+        draft_id: Option<uuid::Uuid>,
     ) -> Result<(), String> {
         let ws = (!workspace.trim().is_empty()).then(|| PathBuf::from(workspace));
         let session = Arc::new(self.store.create(ws, title)?);
         let thread_id = session.id().await;
-        self.activate_session(thread_id, session).await;
+        self.activate_session(thread_id, session, draft_id).await;
         self.refresh_threads().await;
         Ok(())
     }
 
     pub async fn select_thread(&mut self, thread_id: String) -> Result<(), String> {
         let session = Arc::new(self.store.load(&thread_id)?);
-        self.activate_session(thread_id, session).await;
+        self.activate_session(thread_id, session, None).await;
         Ok(())
     }
 
@@ -129,7 +130,7 @@ impl LocalOrchestrator {
             .as_ref()
             .is_some_and(|a| a.thread_id == thread_id)
         {
-            self.interrupt();
+            self.detach().await;
             self.active = None;
         }
         // The bridge acknowledges successful deletion for all transports.
@@ -138,7 +139,7 @@ impl LocalOrchestrator {
 
     pub async fn send_prompt(&mut self, thread_id: &str, text: String) -> Result<(), String> {
         let Some(active) = self.active.as_ref().filter(|a| a.thread_id == thread_id) else {
-            return Err("Session is no longer active. Reopen it to send your message.".into());
+            return Err("Thread is no longer active. Reopen it to send your message.".into());
         };
         let window = self.provider.model_capabilities().context_window;
         let projection = ContextProjectionSettings::for_window(window);
@@ -172,6 +173,33 @@ impl LocalOrchestrator {
         }
     }
 
+    /// Change the in-process provider without restarting the session or
+    /// writing its credentials to desktop settings, the environment or Wire.
+    pub(super) async fn configure_provider(
+        &mut self,
+        provider: &str,
+        model: &str,
+        key: String,
+    ) -> Result<(), String> {
+        let provider = local_provider(provider, model, key)?;
+        if let Some(active) = self.active.as_mut() {
+            const BUSY: &str = "Wait for the current turn to finish before changing providers.";
+            if active.lifecycle.is_running().await {
+                return Err(BUSY.into());
+            }
+            // A cancelled round may still be unwinding. Only replace the
+            // provider when the local session exclusively owns its agent.
+            let agent = Arc::get_mut(&mut active.agent).ok_or(BUSY)?;
+            agent.provider = Arc::clone(&provider);
+            agent.set_variant_selection(Default::default());
+            agent.clear_image_pause();
+        }
+        self.provider_picker = build_provider_picker(&provider);
+        self.provider = provider;
+        self.refresh_provider_picker().await;
+        Ok(())
+    }
+
     /// Toggle the favorite flag on the local provider's model.
     pub async fn toggle_favorite(&mut self, model: String) {
         for row in &mut self.provider_picker.rows {
@@ -193,9 +221,19 @@ impl LocalOrchestrator {
         Ok(())
     }
 
-    pub fn interrupt(&self) {
+    pub async fn interrupt(&self, thread_id: &str) {
+        if let Some(active) = self.active.as_ref().filter(|a| a.thread_id == thread_id) {
+            active
+                .lifecycle
+                .record_interrupt(nuo_protocol::RoundInterruptReason::User);
+            active.lifecycle.cancel_current().await;
+        }
+    }
+
+    async fn detach(&self) {
         if let Some(active) = self.active.as_ref() {
             active.lifecycle.supersede();
+            active.lifecycle.cancel_current().await;
         }
     }
 
@@ -229,31 +267,42 @@ impl LocalOrchestrator {
     }
 
     pub async fn shutdown(mut self) {
-        self.interrupt();
+        self.detach().await;
         self.active = None;
         if let Some(task) = self.pump_task.take() {
             task.abort();
         }
     }
 
-    async fn activate_session(&mut self, thread_id: String, session: Arc<DesktopSession>) {
-        self.interrupt();
+    async fn activate_session(
+        &mut self,
+        thread_id: String,
+        session: Arc<DesktopSession>,
+        draft_id: Option<uuid::Uuid>,
+    ) {
+        self.detach().await;
+        let role = super::data::ROLE;
         let identity = AgentIdentity {
-            name: "developer".to_string(),
+            name: role.to_string(),
             mission: "You are Nuo Desktop's local assistant running in monolithic mode."
                 .to_string(),
             directive: None,
         };
+        let mut host = nuo_agent::KernelHost::none()
+            .with_workspace(Arc::new(nuo_workspace::local::LocalWorkspace::default()))
+            .with_tool_policy(authorize_local);
+        if let Some(port) = super::data::Retrieval::load(&thread_id) {
+            host = host.with_retrieval(port);
+        }
         let agent = Arc::new(
             Agent::builder(Arc::clone(&self.provider), Vec::new(), identity)
-                .with_host(
-                    nuo_agent::KernelHost::none()
-                        .with_workspace(Arc::new(nuo_workspace::local::LocalWorkspace::default()))
-                        .with_tool_policy(authorize_local),
-                )
+                .with_host(host)
                 .build(),
         );
+        agent.set_active_role(Some(role.into()));
         let record = session.snapshot().await;
+        // Bind the agent to this session's persisted root on both creation and resume.
+        agent.set_permission_scope(role, record.workspace);
         let snapshot = ThreadSnapshot {
             pricing: BTreeMap::new(),
             thread_id: thread_id.clone(),
@@ -308,6 +357,7 @@ impl LocalOrchestrator {
             send_and_wake(
                 tx,
                 UiEvent::ThreadSubscribed {
+                    draft_id,
                     thread_id: thread_id.clone(),
                 },
                 &self.on_wake,
@@ -327,35 +377,61 @@ impl LocalOrchestrator {
 /// back to [`NoProvider`] so the desktop workbench opens immediately even
 /// without an API key configured.
 fn resolve_local_provider() -> Arc<dyn Provider> {
-    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
-        && !key.trim().is_empty()
-    {
-        let model = std::env::var("NUO_DESKTOP_MODEL")
-            .ok()
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| "claude-sonnet-4-6".to_string());
-        return Arc::new(AnthropicMessagesProvider::new(
-            key,
-            model,
-            "https://api.anthropic.com/v1/messages",
-        ));
-    }
-    if let Ok(key) = std::env::var("OPENAI_API_KEY")
-        && !key.trim().is_empty()
-    {
-        let model = std::env::var("NUO_DESKTOP_MODEL")
-            .ok()
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| "gpt-5.4".to_string());
-        return Arc::new(OpenAiChatCompletionsProvider::new(key, model));
+    let model = std::env::var("NUO_DESKTOP_MODEL").unwrap_or_default();
+    for (id, variable) in [
+        ("anthropic", "ANTHROPIC_API_KEY"),
+        ("openai", "OPENAI_API_KEY"),
+    ] {
+        if let Ok(key) = std::env::var(variable)
+            && let Ok(provider) = local_provider(id, &model, key)
+        {
+            return provider;
+        }
     }
     Arc::new(NoProvider)
 }
 
-/// Project the environment-resolved local provider into the shared
+fn local_provider(id: &str, model: &str, key: String) -> Result<Arc<dyn Provider>, String> {
+    let model = model.trim();
+    if model.chars().any(char::is_control) {
+        return Err("Enter a single model ID.".into());
+    }
+    let key = if key.trim().len() == key.len() {
+        key
+    } else {
+        key.trim().to_owned()
+    };
+    if key.is_empty() {
+        return Err("Enter an API key.".into());
+    }
+    if !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("Enter a single API key without spaces or line breaks.".into());
+    }
+    let selected_model = |default: &str| {
+        if model.is_empty() {
+            default.to_owned()
+        } else {
+            model.to_owned()
+        }
+    };
+    match id {
+        "anthropic" => Ok(Arc::new(AnthropicMessagesProvider::new(
+            key,
+            selected_model("claude-sonnet-4-6"),
+            "https://api.anthropic.com/v1/messages",
+        ))),
+        "openai" => Ok(Arc::new(OpenAiChatCompletionsProvider::new(
+            key,
+            selected_model("gpt-5.4"),
+        ))),
+        _ => Err("Choose OpenAI or Anthropic for Standalone mode.".into()),
+    }
+}
+
+/// Project the local provider into the shared
 /// ProviderPickerSnapshot shape so the desktop model picker works identically
 /// in monolithic and Wire modes.
-fn build_provider_picker(provider: &Arc<dyn Provider>) -> ProviderPickerSnapshot {
+pub(crate) fn build_provider_picker(provider: &Arc<dyn Provider>) -> ProviderPickerSnapshot {
     let provider_id = provider.provider_id();
     let model = provider.model();
     let is_no_provider = provider_id == nuo_protocol::unavailable::NO_PROVIDER_ID;
@@ -439,6 +515,109 @@ fn authorize_local(
 }
 
 #[cfg(test)]
+mod roundtrip;
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+    use crate::backend::bridge::UiSender;
+
+    #[test]
+    fn standalone_defaults_and_picker_do_not_expose_credentials() {
+        let missing: Arc<dyn Provider> = Arc::new(NoProvider);
+        let picker = build_provider_picker(&missing);
+        assert_eq!(picker.rows[0].provider, NoProvider::ID);
+        assert!(!picker.rows[0].key_ready);
+        assert!(picker.rows[0].models.is_empty());
+
+        for (id, default) in [("openai", "gpt-5.4"), ("anthropic", "claude-sonnet-4-6")] {
+            let provider = local_provider(id, "  ", "private-test-key".into()).unwrap();
+            let picker = build_provider_picker(&provider);
+            assert_eq!(picker.rows[0].provider, id);
+            assert_eq!(picker.rows[0].model, default);
+            assert!(picker.rows[0].key_ready);
+            assert!(!format!("{picker:?}").contains("private-test-key"));
+        }
+        assert!(local_provider("openai", "", "  ".into()).is_err());
+        assert!(local_provider("anthropic", "", "a\nb".into()).is_err());
+        assert!(local_provider("unknown", "", "test-key".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn standalone_rebinds_only_while_idle_and_preserves_the_active_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::platform::paths::TestDesktopPathsGuard::install(tmp.path());
+        let store = DesktopThreadStore::open_default();
+        let (tx, mut rx) = UiSender::channel(16);
+        let mut local = LocalOrchestrator::start(store, Some(tx), Arc::new(|| {})).await;
+        local
+            .configure_provider("anthropic", "", "test-key".into())
+            .await
+            .unwrap();
+        local
+            .create_thread(tmp.path().display().to_string(), None, None)
+            .await
+            .unwrap();
+        let active = local.active.as_ref().unwrap();
+        let id = active.thread_id.clone();
+        let session = Arc::clone(&active.session);
+        let lifecycle = Arc::clone(&active.lifecycle);
+        let record = crate::platform::paths::threads_dir().join(format!("{id}.json"));
+        let original = std::fs::read(&record).unwrap();
+        let snapshot = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|event| match event {
+                UiEvent::ThreadSnapshotLoaded(snapshot) => Some(snapshot),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(snapshot.provider, "anthropic");
+        assert_eq!(snapshot.model, "claude-sonnet-4-6");
+        assert_eq!(
+            snapshot.provider_picker.unwrap().rows[0].model,
+            snapshot.model
+        );
+        while rx.try_recv().is_ok() {}
+
+        let round = lifecycle.begin().await;
+        assert!(
+            local
+                .configure_provider("openai", "", "test-key".into())
+                .await
+                .is_err()
+        );
+        assert!(lifecycle.is_current(round.generation));
+        assert!(!round.token.is_cancelled());
+        assert_eq!(local.provider.provider_id(), "anthropic");
+        assert!(rx.try_recv().is_err());
+        local.interrupt("unrelated").await;
+        assert!(!round.token.is_cancelled());
+        local.interrupt(&id).await;
+        assert!(round.token.is_cancelled());
+        assert!(lifecycle.finish(round.generation).await);
+        assert!(!lifecycle.is_running().await);
+
+        local
+            .configure_provider("openai", " my-model ", "private-test-key".into())
+            .await
+            .unwrap();
+        let current = local.active.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&current.session, &session));
+        assert!(Arc::ptr_eq(&current.lifecycle, &lifecycle));
+        assert!(Arc::ptr_eq(&current.agent.provider, &local.provider));
+        assert_eq!(current.agent.workspace_root().as_deref(), Some(tmp.path()));
+        assert_eq!(current.agent.provider.model(), "my-model");
+        assert!(
+            matches!(rx.try_recv(), Ok(UiEvent::ProviderPickerLoaded(picker))
+            if picker.rows[0].provider == "openai" && picker.rows[0].model == "my-model")
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(std::fs::read(record).unwrap(), original);
+        assert!(!crate::platform::paths::config_file().exists());
+        local.shutdown().await;
+    }
+}
+
+#[cfg(test)]
 mod authorization_tests {
     use super::authorize_local;
     use nuo_authorization::permission_policy::{Authorization, ToolAccess};
@@ -461,5 +640,100 @@ mod authorization_tests {
         assert_eq!(authorize_local(access), Authorization::Deny);
         access.safe_without_target = true;
         assert_eq!(authorize_local(access), Authorization::Deny);
+    }
+}
+
+#[cfg(test)]
+mod data_tests {
+    use super::*;
+    use crate::{backend::data, platform::paths, state::StartupMode};
+    use serde_json::json;
+    use std::fs;
+
+    #[tokio::test]
+    async fn standalone_only_injects_authorized_data_for_the_active_thread() {
+        let temp = tempfile::tempdir().unwrap();
+        let _paths = paths::TestDesktopPathsGuard::install(temp.path());
+        let dirs = paths::get();
+        let store = DesktopThreadStore::open_default();
+        let mut local = LocalOrchestrator::start(store, None, Arc::new(|| {})).await;
+        local
+            .create_thread(String::new(), None, None)
+            .await
+            .unwrap();
+        let active = local.active.as_ref().unwrap();
+        let id = active.thread_id.clone();
+        let request = temp.path().join("input.json");
+        let send = async |body: serde_json::Value| {
+            fs::write(&request, body.to_string()).unwrap();
+            data::run(
+                StartupMode::Local,
+                &["request".into(), request.to_str().unwrap().into()],
+            )
+            .await
+        };
+        send(json!({"kind":"documents","request":{"action":"put","scope":"default",
+            "document":{"id":"rule","source":"policy.txt","text":"code PAPAYA718","readers":[{"session":id}]}}})).await.unwrap();
+        assert!(
+            active
+                .agent
+                .prepare_round_material(&id, "code")
+                .await
+                .evidence
+                .is_none()
+        );
+        fs::create_dir_all(&dirs.config_dir).unwrap();
+        fs::write(
+            dirs.config_dir.join("retrieval.json"),
+            r#"{"auto":true,"producers":["knowledge:default","artifacts"],"max_latency_ms":5000}"#,
+        )
+        .unwrap();
+        local.select_thread(id.clone()).await.unwrap();
+        let agent = local.active.as_ref().unwrap().agent.clone();
+        assert_eq!(agent.active_role().as_deref(), Some("developer"));
+        let ask = async |s: &str, q: &str| {
+            agent
+                .prepare_round_material(s, q)
+                .await
+                .evidence
+                .unwrap_or_default()
+        };
+        assert!(ask(&id, "code").await.contains("PAPAYA718"));
+        assert!(ask("another", "code").await.is_empty());
+        agent.set_active_role(Some("other".into()));
+        assert!(ask(&id, "code").await.is_empty());
+        agent.set_active_role(Some("developer".into()));
+        send(json!({"kind":"documents","request":{"action":"set_readers","scope":"default","id":"rule","readers":[]}})).await.unwrap();
+        assert!(ask(&id, "code").await.is_empty());
+
+        let path = temp.path().join("numbers");
+        fs::write(&path, "42\n-3").unwrap();
+        let reply = data::run(
+            StartupMode::Local,
+            &[
+                "upload".into(),
+                path.to_str().unwrap().into(),
+                "text/plain".into(),
+                "60".into(),
+            ],
+        )
+        .await
+        .unwrap();
+        let artifact: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        let query = format!("artifact:{}", artifact["id"].as_str().unwrap());
+        assert!(ask(&id, &query).await.is_empty());
+        send(json!({"kind":"artifact","request":{"action":"grant","id":artifact["id"],"reader":{"role":"developer"}}})).await.unwrap();
+        let evidence = ask(&id, &query).await;
+        assert!(evidence.contains("integer_column") && evidence.contains("39"));
+        agent.seed_permissions_from_config(
+            &[],
+            &[nuo_authorization::config::PermissionRuleConfig {
+                tool: "*".into(),
+                scope: "*".into(),
+            }],
+        );
+        assert!(ask(&id, &query).await.is_empty());
+        assert!(send(json!({"kind":"memory","request":{"action":"status","role":"developer","session":id}})).await.unwrap_err().contains("persistent role memory"));
+        local.shutdown().await;
     }
 }

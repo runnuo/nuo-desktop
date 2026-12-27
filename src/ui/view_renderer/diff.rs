@@ -1,6 +1,6 @@
 //! Native diff layouts share one line comparison and summary.
 use nuo_ui_view::{PatchOp, UiNode};
-use optics_ui::{Align, Color, FontFamily, Frame};
+use optics_app::ui::{Align, Color, FontFamily, Frame};
 
 use crate::platform::plugins::Diff;
 use crate::ui::layout::{metric, text};

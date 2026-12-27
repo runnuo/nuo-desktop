@@ -4,7 +4,7 @@
 //! session column capped at 696pt of prose width, and a dock 12pt wider on each
 //! side capped at 720pt.
 
-use optics_ui::Input;
+use optics_app::ui::Input;
 
 use crate::state::AppState;
 
@@ -81,10 +81,10 @@ pub mod text {
     pub const UI: f32 = 13.0;
     pub const SMALL: f32 = 12.0;
     pub const MICRO: f32 = 11.0;
-    pub const PROSE: f32 = 14.0;
-    pub const H1: f32 = 17.0;
-    pub const H2: f32 = 15.0;
-    pub const H3: f32 = 14.0;
+    pub const PROSE: f32 = 15.0;
+    pub const H1: f32 = 20.0;
+    pub const H2: f32 = 17.0;
+    pub const H3: f32 = 15.0;
     pub const CODE: f32 = 13.0;
 }
 
@@ -92,7 +92,6 @@ pub mod text {
 pub mod metric {
     pub const ROW: f32 = 28.0;
     pub const TOOLBAR: f32 = 40.0;
-    pub const HEADER: f32 = 44.0;
     pub const RADIUS: f32 = 8.0;
     pub const RADIUS_LG: f32 = 14.0;
 }

@@ -17,11 +17,8 @@ nuo-agent-tools = { path = "../nuo-agent/crates/nuo-agent-tools" }
 
 [patch."https://github.com/ming2k/optics"]
 optics-app = { path = "../../optics/crates/optics-app" }
-optics-ui = { path = "../../optics/crates/optics-ui" }
-optics-window = { path = "../../optics/crates/optics-window" }
 optics-build = { path = "../../optics/crates/optics-build" }
 
 [env]
-OPTICS_SOURCE_DIR = { value = "../../optics", relative = true }
 OPTICS_BUILD_DIR = { value = "../../optics/build", relative = true }
 OPTICS_DYNAMIC = "1"

@@ -1,11 +1,16 @@
 //! Pure, IO-free application state for `nuo-desktop` (`[INV-DESK-03]`).
 
+pub(crate) mod computer_use;
+pub(crate) mod discover;
+pub(crate) mod folders;
 pub mod reducer;
 pub mod session_view;
 pub mod settings;
+pub(crate) mod workflow;
 
 use std::path::PathBuf;
 
+pub use crate::platform::config::ThreadFolder;
 use crate::platform::config::{DesktopConfig, RemoteProfile};
 use crate::state::settings::{
     AccentChoice, InspectorTab, SettingsTab, ThemeMode, default_inspector_width,
@@ -15,8 +20,8 @@ use nuo_protocol::{
     ComposerCompletion, PermissionDecision, PluginAdmission, PluginInventory, PluginKind,
     ProviderPickerSnapshot, QueuedMessage, RoundEvent, StateDelta, ThreadSnapshot, TodoStatus,
 };
-use optics_ui::TextBuf;
-use optics_ui::patterns::{ToastLevel, ToastQueue};
+use optics_app::ui::TextBuf;
+use optics_app::ui::patterns::{ToastLevel, ToastQueue};
 
 #[cfg(test)]
 pub use session_view::{
@@ -30,10 +35,23 @@ pub enum StartupMode {
     /// Monolithic in-process agent orchestration backed by `nuo-desktop`'s own
     /// XDG thread store (no external `nuo-server` required).
     Local,
+    /// Private native plugin host launched and owned by this desktop.
+    Managed,
     /// Connect as a pure Wire client to a live local `nuo-server` daemon.
     LocalDaemon,
     /// Connect as a pure Wire client to a remote `ws://` or `wss://` `nuo-server`.
     Remote { url: String, token: Option<String> },
+}
+
+impl StartupMode {
+    pub fn progress(&self) -> &'static str {
+        match self {
+            Self::Local => "Starting Nuo…",
+            Self::Managed => "Starting local plugins…",
+            Self::LocalDaemon => "Finding the Nuo server…",
+            Self::Remote { .. } => "Connecting to the Nuo server…",
+        }
+    }
 }
 
 // The connection label is also visible in logs and diagnostic snapshots.
@@ -42,6 +60,7 @@ impl std::fmt::Debug for StartupMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Local => "Local",
+            Self::Managed => "Local plugins",
             Self::LocalDaemon => "LocalDaemon",
             Self::Remote { .. } => "Remote",
         })
@@ -56,14 +75,62 @@ pub enum ActiveBackendKind {
     Remote,
 }
 
-impl ActiveBackendKind {
+/// Both network transports are the same product mode. Their actual
+/// capabilities still depend on the authenticated transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunMode {
+    Standalone,
+    Managed,
+    Client,
+}
+
+impl RunMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Local => "Local",
-            Self::LocalDaemon => "Local Daemon",
-            Self::Remote => "Remote",
+            Self::Standalone => "Standalone",
+            Self::Managed => "Local plugins",
+            Self::Client => "Client",
         }
     }
+}
+
+impl ActiveBackendKind {
+    pub fn mode(self) -> RunMode {
+        match self {
+            Self::Local => RunMode::Standalone,
+            Self::LocalDaemon | Self::Remote => RunMode::Client,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.mode().label()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionPage {
+    #[default]
+    Modes,
+    Socket,
+    WebSocket,
+    SaveProfile,
+    Profiles,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionChange {
+    Standalone,
+    Managed,
+    Socket,
+    WebSocket,
+    Disconnect,
+}
+
+#[derive(Default)]
+pub struct ConnectionPanel {
+    pub page: ConnectionPage,
+    pub pending: Option<ConnectionChange>,
+    pub issue: Option<String>,
 }
 
 /// Connection lifecycle state rendered in the top bar and status footer.
@@ -123,9 +190,28 @@ impl PluginSummary {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginTab {
+    Desktop,
+    Server,
+    Workflows,
+}
+
 /// Events emitted by the background Tokio runtime to the `optics` main thread.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum UiEvent {
+    LoginPending {
+        id: uuid::Uuid,
+        prompt: discover::LoginPrompt,
+    },
+    ManagedStarted,
+    PluginDefault(Option<(String, String)>),
+    Discover(Box<discover::Reply>),
+    ConnectionArtwork(
+        uuid::Uuid,
+        std::sync::Arc<crate::backend::catalog::artwork::Artwork>,
+    ),
+    ListingArtwork(std::sync::Arc<crate::backend::catalog::artwork::Artwork>),
     Connecting {
         label: String,
     },
@@ -134,6 +220,7 @@ pub enum UiEvent {
         endpoint: String,
     },
     Disconnected,
+    DesktopPluginsUpdated(Result<Box<crate::platform::plugins::DesktopPlugins>, String>),
     PluginInventoryLoaded(Vec<PluginSummary>),
     ExtensionsLoaded(
         Vec<nuo_protocol::extension_contract::ExtensionRevision>,
@@ -153,9 +240,23 @@ pub enum UiEvent {
     ThreadRemoved(String),
     ThreadSubscribed {
         thread_id: String,
+        draft_id: Option<uuid::Uuid>,
+    },
+    ThreadCreationFailed {
+        draft_id: uuid::Uuid,
+        error: String,
     },
     ThreadSnapshotLoaded(Box<ThreadSnapshot>),
+    ThreadPhaseChanged(nuo_protocol::ThreadPhaseUpdate),
+    PermissionsCleared {
+        thread_id: String,
+    },
+    McpServers {
+        thread_id: String,
+        servers: Vec<nuo_protocol::McpServerInfo>,
+    },
     ProviderPickerLoaded(ProviderPickerSnapshot),
+    LocalProviderConfigured,
     ProviderSwitched {
         provider: String,
         model: String,
@@ -191,7 +292,10 @@ pub enum ShellCommand {
     OpenSettings,
     OpenModelPicker,
     OpenConnection,
+    OpenProviderConnections,
+    OpenExtensions,
     OpenPlugins,
+    OpenMcp,
     ToggleFind,
     CopyTranscript,
     ExportTranscript,
@@ -208,20 +312,23 @@ pub enum ShellCommand {
 impl ShellCommand {
     pub fn label(&self) -> String {
         match self {
-            Self::NewThread => "New session".to_string(),
-            Self::RefreshThreads => "Refresh sessions".to_string(),
+            Self::NewThread => "New thread".to_string(),
+            Self::RefreshThreads => "Refresh threads".to_string(),
             Self::ToggleSidebar => "Toggle sidebar".to_string(),
             Self::ToggleInspector => "Toggle inspector".to_string(),
             Self::OpenSettings => "Open settings".to_string(),
             Self::OpenModelPicker => "Switch model".to_string(),
-            Self::OpenConnection => "Manage connections".to_string(),
-            Self::OpenPlugins => "Open server plugins".to_string(),
+            Self::OpenConnection => "Run mode and servers".to_string(),
+            Self::OpenProviderConnections => "Connections".to_string(),
+            Self::OpenExtensions => "Extensions · Marketplace".to_string(),
+            Self::OpenPlugins => "Open plugins".to_string(),
+            Self::OpenMcp => "MCP servers".to_string(),
             Self::ToggleFind => "Find in transcript".to_string(),
             Self::CopyTranscript => "Copy transcript".to_string(),
             Self::ExportTranscript => "Export transcript…".to_string(),
             Self::InterruptRound => "Stop current turn".to_string(),
-            Self::CloseTab => "Close current tab".to_string(),
-            Self::ReopenClosedTab => "Reopen closed tab".to_string(),
+            Self::CloseTab => "Close current thread".to_string(),
+            Self::ReopenClosedTab => "Reopen closed thread".to_string(),
             Self::CycleTheme => "Cycle color scheme".to_string(),
             Self::SelectTheme(mode) => format!("Color scheme: {}", mode.short_label()),
             Self::SelectAccent(accent) => format!("Accent: {}", accent.label()),
@@ -233,6 +340,7 @@ impl ShellCommand {
     pub fn hint(&self) -> Option<&'static str> {
         match self {
             Self::NewThread => Some("Ctrl+N"),
+            Self::OpenExtensions => Some("Ctrl+Shift+X"),
             Self::ToggleSidebar => Some("Ctrl+B"),
             Self::ToggleInspector => Some("Ctrl+Alt+B"),
             Self::OpenSettings => Some("Ctrl+,"),
@@ -248,12 +356,15 @@ impl ShellCommand {
 /// Actions emitted by immediate-mode UI interactions during a frame.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UserAction {
+    Discover(discover::DiscoverAction),
     SwitchLocal,
+    SwitchManaged,
     SwitchLocalDaemon,
     SwitchRemote {
         url: String,
         token: Option<String>,
     },
+    UpdateDesktopPlugins(crate::platform::plugins::DesktopPluginChange),
     RefreshPlugins,
     ManageWorkflow(nuo_protocol::plugin::management::WorkflowChange),
     QueryWorkflowHistory(nuo_protocol::plugin::history::HistoryQuery),
@@ -293,12 +404,31 @@ pub enum UserAction {
     SetReducedMotion(bool),
     SetTextScale(f32),
     RefreshThreads,
+    ShowHome,
     CreateThread,
+    SubmitDraft,
+    ConfigureLocalProvider,
     SelectThread(String),
+    CreateFolder(String),
+    RenameFolder {
+        id: String,
+        name: String,
+    },
+    RemoveFolder(String),
+    MoveToFolder {
+        thread_id: String,
+        folder_id: Option<String>,
+    },
     RequestDelete(String),
     ConfirmDelete,
     SetWorkspace(String),
+    SwitchWorkspace(String),
     SendPrompt(String),
+    InspectCapture(computer_use::Side),
+    DismissCaptures,
+    McpServers {
+        reconnect: Option<String>,
+    },
     InterruptRound,
     ResolvePermission {
         thread_id: String,
@@ -354,6 +484,7 @@ pub enum UserAction {
     },
     ResetLayout,
     TogglePluginsDrawer,
+    OpenPluginTab(PluginTab),
     ToggleConnectionPanel,
     Disconnect,
     // ---- shell / layout / navigation -----------------------------------
@@ -374,8 +505,6 @@ pub enum UserAction {
     PrevFindMatch,
     TabSelect(usize),
     TabClose(usize),
-    TabMove(usize, usize),
-    TabNew,
     TabReopen,
     TogglePinThread(String),
     ToggleQueuePaused,
@@ -387,7 +516,21 @@ pub enum UserAction {
 /// Commands dispatched from the pure reducer to the background Tokio runtime.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BackendCmd {
+    SignIn {
+        id: uuid::Uuid,
+        entry: Box<crate::backend::catalog::Entry>,
+        target: discover::ConnectionTarget,
+    },
+    CancelSignIn(uuid::Uuid),
+    CopyLogin(ProviderKey),
+    Discover(Box<discover::Request>),
     Connect(StartupMode),
+    ConfigureLocalProvider {
+        provider: String,
+        model: String,
+        api_key: ProviderKey,
+    },
+    UpdateDesktopPlugins(crate::platform::plugins::DesktopPluginChange),
     RefreshPlugins,
     ManageWorkflow(nuo_protocol::plugin::management::WorkflowChange),
     QueryWorkflowHistory(nuo_protocol::plugin::history::HistoryQuery),
@@ -419,6 +562,7 @@ pub enum BackendCmd {
     RefreshThreads,
     CreateThread {
         project: String,
+        draft_id: Option<uuid::Uuid>,
         role: Option<String>,
     },
     SelectThread(String),
@@ -442,6 +586,10 @@ pub enum BackendCmd {
     SlashCommand {
         thread_id: String,
         text: String,
+    },
+    McpServers {
+        thread_id: String,
+        reconnect: Option<String>,
     },
     CompleteComposer {
         thread_id: Option<String>,
@@ -496,14 +644,14 @@ pub enum BackendCmd {
     Shutdown,
 }
 
-/// One open tab in the session tab strip.
+/// Session retained for keyboard navigation and startup restore.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabEntry {
     pub thread_id: String,
     pub title: String,
 }
 
-/// Pure multi-tab navigation state.
+/// Session history, persisted using the original open_tabs config key.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TabBarState {
     pub open: Vec<TabEntry>,
@@ -577,23 +725,6 @@ impl TabBarState {
         Some(entry)
     }
 
-    /// Move `from` to `to` using post-removal coordinates (the `TabStrip`
-    /// pattern's `TabAction::Move` contract).
-    pub fn move_tab(&mut self, from: usize, to: usize) {
-        if from >= self.open.len() {
-            return;
-        }
-        let active_id = self.active_thread_id().map(str::to_string);
-        let entry = self.open.remove(from);
-        let target = to.min(self.open.len());
-        self.open.insert(target, entry);
-        if let Some(active_id) = active_id
-            && let Some(idx) = self.open.iter().position(|e| e.thread_id == active_id)
-        {
-            self.active = idx;
-        }
-    }
-
     /// Refresh cached titles from the latest thread list and drop stale tabs.
     pub fn retain_existing(&mut self, threads: &[ThreadItem]) {
         let active_id = self.active_thread_id().map(str::to_string);
@@ -655,23 +786,89 @@ impl Default for FindState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct SessionTarget {
+    workspace: PathBuf,
+    role: Option<String>,
+}
+
+enum DraftSource {
+    Home,
+    Session(String),
+}
+
+/// Only the matching subscription may transfer the draft.
+pub struct OpeningDraft {
+    id: uuid::Uuid,
+    target: SessionTarget,
+    source: DraftSource,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ProviderKey(String);
+
+impl ProviderKey {
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for ProviderKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProviderKey([redacted])")
+    }
+}
+
+pub struct LocalProviderForm {
+    pub anthropic: bool,
+    pub model: TextBuf,
+    pub key: TextBuf,
+}
+
+impl Default for LocalProviderForm {
+    fn default() -> Self {
+        Self {
+            anthropic: false,
+            model: TextBuf::new(256, ""),
+            key: TextBuf::new(8192, ""),
+        }
+    }
+}
+
 /// Root UI state owned on the `optics` main thread.
 pub struct AppState {
+    pub discover: discover::Discover,
+    pub managed: bool,
+    pub plugin_model: Option<(String, String)>,
     pub connection: ConnectionState,
     pub workspace_path: PathBuf,
+    /// Server paths belong only to this connection, never the desktop config.
+    pub server_workspace: PathBuf,
     pub threads: Vec<ThreadItem>,
     pub thread_filter_buf: TextBuf,
     pub session: SessionView,
     pub pending_delete: Option<String>,
     pub drafts: std::collections::HashMap<String, String>,
-    pub collapsed_projects: std::collections::HashSet<String>,
+    pub thread_folders: Vec<ThreadFolder>,
+    pub collapsed_folders: std::collections::HashSet<String>,
+    pub sidebar: crate::ui::sidebar::SidebarState,
     pub prefer_inspector: bool,
     pub rails_compete: bool,
     pub composer_buf: TextBuf,
+    /// The home draft is never persisted or sent through the backend.
+    pub home_draft: TextBuf,
+    pub focus_draft: bool,
+    pub opening_draft: Option<OpeningDraft>,
+    pub server_workspace_buf: TextBuf,
     pub stdin_reply_buf: TextBuf,
     pub selected_role: Option<String>,
     pub show_model_picker: bool,
+    pub local_picker: Option<ProviderPickerSnapshot>,
+    pub local_provider: LocalProviderForm,
     pub desktop_plugins: crate::platform::plugins::DesktopPlugins,
+    pub desktop_plugins_loading: bool,
+    pub desktop_plugin_error: Option<String>,
+    pub plugin_tab: PluginTab,
     pub server_plugins: Vec<PluginSummary>,
     pub distributions: Vec<nuo_protocol::extension_contract::ExtensionRevision>,
     pub revisions: Vec<nuo_protocol::plugin::bundle::Revision>,
@@ -679,6 +876,8 @@ pub struct AppState {
     pub setup_values: std::collections::BTreeMap<String, TextBuf>,
     pub workflow_id: TextBuf,
     pub workflow_review: Option<Box<nuo_protocol::plugin::management::ChangeReview>>,
+    pub(crate) workflow_form: Option<workflow::FormDraft>,
+    pub(crate) pending_wait_change: Option<workflow::PendingWait>,
     pub workflow_history: Option<Box<nuo_protocol::plugin::history::HistoryResponse>>,
     pub workflow_export_verified_only: bool,
     pub workflow_values: std::collections::BTreeMap<String, TextBuf>,
@@ -686,10 +885,12 @@ pub struct AppState {
     pub setup_id: TextBuf,
     pub setup_prompt: TextBuf,
     pub setup_review: Option<Box<nuo_protocol::plugin::setup::SetupReview>>,
+    pub(crate) pending_setup: Option<nuo_protocol::plugin::setup::WorkflowSetup>,
     pub extension_result: Option<nuo_ui_view::UiView>,
     pub server_plugins_loading: bool,
     pub show_plugins_drawer: bool,
     pub show_connection_panel: bool,
+    pub connection_panel: ConnectionPanel,
     pub theme_mode: ThemeMode,
     pub profiles: Vec<RemoteProfile>,
     pub remote_name_buf: TextBuf,
@@ -716,6 +917,7 @@ pub struct AppState {
     pub model_search_buf: TextBuf,
     pub plugin_search_buf: TextBuf,
     pub toasts: ToastQueue,
+    pub(crate) hints: crate::ui::hints::Hints,
     /// Client-side follow-up queue used by the monolithic local backend (the
     /// Wire backends own their queue server-side and push `QueueUpdated`).
     pub local_queue: Vec<QueuedMessage>,
@@ -731,6 +933,8 @@ pub struct AppState {
     /// One-shot request for the UI thread to open the transcript save dialog.
     pub pending_export: bool,
     pub icons: crate::ui::icons::IconSet,
+    pub(crate) listing_images: crate::ui::listing_images::ListingImages,
+    pub(crate) capture_textures: crate::ui::capture_texture::CaptureTextures,
 }
 
 impl Default for AppState {
@@ -745,15 +949,70 @@ impl AppState {
         self.threads.iter().find(|t| t.id == id)
     }
 
+    pub fn default_workspace(&self) -> &std::path::Path {
+        if self.active_kind() == Some(ActiveBackendKind::Remote) {
+            &self.server_workspace
+        } else {
+            &self.workspace_path
+        }
+    }
+
+    fn set_default_workspace(&mut self, path: PathBuf) {
+        if self.active_kind() == Some(ActiveBackendKind::Remote) {
+            self.server_workspace = path;
+        } else {
+            self.workspace_path = path;
+        }
+    }
+
     pub fn session_workspace(&self) -> String {
+        if let Some(root) = &self.session.workspace_root {
+            return root.display().to_string();
+        }
         self.current_thread()
             .map(|t| t.workspace.clone())
-            .filter(|w| !w.trim().is_empty())
-            .unwrap_or_else(|| self.workspace_path.display().to_string())
+            .unwrap_or_else(|| self.default_workspace().display().to_string())
+    }
+
+    /// A thread being selected also has an empty transcript until its snapshot arrives.
+    pub fn blank_workspace(&self) -> Option<&std::path::Path> {
+        let target = self.session.blank_target.as_ref()?;
+        (target.role == self.selected_role
+            && self.session.transcript_empty()
+            && self.session.round_counter == 0
+            && self.session.activity.is_none()
+            && self.is_idle())
+        .then_some(target.workspace.as_path())
+    }
+
+    pub fn local_model(&self) -> Option<&str> {
+        self.local_picker
+            .as_ref()?
+            .rows
+            .iter()
+            .find(|row| row.key_ready && !row.model.trim().is_empty())
+            .map(|row| row.model.as_str())
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.active_kind().is_some()
+            && self.opening_draft.is_none()
+            && !self.session.is_streaming
+            && self.effective_queue().0.is_empty()
+            && self.session.pending_permission.is_none()
+            && self.session.pending_question.is_none()
+            && self.session.pending_stdin.is_none()
     }
 
     pub fn modal_open(&self) -> bool {
         self.pending_delete.is_some()
+            || self
+                .session
+                .computer
+                .as_ref()
+                .is_some_and(|c| c.detail.is_some())
+            || self.session.mcp_panel.is_some()
+            || self.discover.modal()
             || self.show_model_picker
             || self.settings_open
             || self.show_connection_panel
@@ -779,10 +1038,17 @@ impl AppState {
         sandbox_dir: Option<String>,
         config: DesktopConfig,
     ) -> Self {
-        let config = config.sanitized();
+        let mut config = config.sanitized();
+        // A command-line mode override must never subscribe to another
+        // profile's tabs or start a thread with an unavailable agent.
+        if config.managed != (*initial_mode == StartupMode::Managed) {
+            config.open_tabs.clear();
+            config.active_thread = None;
+            config.default_role = None;
+        }
         let (initial_url, initial_token) = match initial_mode {
             StartupMode::Remote { url, token } => (url.as_str(), token.as_deref().unwrap_or("")),
-            _ => ("ws://127.0.0.1:9800", ""),
+            _ => ("", ""),
         };
         let workspace_path = config
             .workspace_path
@@ -815,19 +1081,34 @@ impl AppState {
         Self {
             connection: ConnectionState::Disconnected,
             workspace_path,
+            server_workspace: PathBuf::new(),
             threads: Vec::new(),
             thread_filter_buf: TextBuf::new(256, ""),
             session: SessionView::default(),
             pending_delete: None,
             drafts: Default::default(),
-            collapsed_projects: Default::default(),
+            thread_folders: config.thread_folders,
+            collapsed_folders: Default::default(),
+            sidebar: Default::default(),
             prefer_inspector: false,
             rails_compete: false,
             composer_buf: TextBuf::new(16 * 1024, ""),
+            home_draft: TextBuf::new(16 * 1024, ""),
+            opening_draft: None,
+            server_workspace_buf: TextBuf::new(4096, ""),
+            focus_draft: false,
             stdin_reply_buf: TextBuf::new(512, ""),
             selected_role: config.default_role.clone(),
             show_model_picker: false,
+            managed: *initial_mode == StartupMode::Managed,
+            discover: Default::default(),
+            plugin_model: None,
+            local_picker: None,
+            local_provider: Default::default(),
             desktop_plugins: Default::default(),
+            desktop_plugins_loading: false,
+            desktop_plugin_error: None,
+            plugin_tab: PluginTab::Desktop,
             server_plugins: Vec::new(),
             distributions: vec![],
             revisions: vec![],
@@ -835,6 +1116,8 @@ impl AppState {
             setup_values: Default::default(),
             workflow_id: TextBuf::new(48, ""),
             workflow_review: None,
+            workflow_form: None,
+            pending_wait_change: None,
             workflow_history: None,
             workflow_export_verified_only: false,
             workflow_values: Default::default(),
@@ -842,10 +1125,12 @@ impl AppState {
             setup_id: TextBuf::new(128, ""),
             setup_prompt: TextBuf::new(4096, ""),
             setup_review: None,
+            pending_setup: None,
             extension_result: None,
             server_plugins_loading: false,
             show_plugins_drawer: false,
             show_connection_panel: false,
+            connection_panel: ConnectionPanel::default(),
             theme_mode: config.theme_mode,
             profiles: config.profiles.clone(),
             remote_name_buf: TextBuf::new(128, ""),
@@ -871,6 +1156,7 @@ impl AppState {
             model_search_buf: TextBuf::new(128, ""),
             plugin_search_buf: TextBuf::new(128, ""),
             toasts: ToastQueue::new(),
+            hints: Default::default(),
             local_queue: Vec::new(),
             local_queue_paused: false,
             next_completion_request: 1,
@@ -879,6 +1165,8 @@ impl AppState {
             rename_title_buf: TextBuf::new(256, ""),
             pending_export: false,
             icons: crate::ui::icons::IconSet::default(),
+            listing_images: Default::default(),
+            capture_textures: Default::default(),
         }
     }
 
@@ -894,7 +1182,9 @@ impl AppState {
             sidebar_width: self.sidebar_width,
             inspector_open: self.inspector_open,
             inspector_width: self.inspector_width,
+            managed: self.managed,
             pinned_threads: self.pinned_threads.clone(),
+            thread_folders: self.thread_folders.clone(),
             open_tabs: self
                 .tabs
                 .open
@@ -921,6 +1211,11 @@ impl AppState {
 
     pub fn is_local(&self) -> bool {
         matches!(self.active_kind(), Some(ActiveBackendKind::Local))
+    }
+
+    pub fn needs_provider(&self) -> bool {
+        (self.is_local() && self.local_model().is_none())
+            || (self.managed && self.plugin_model.is_none())
     }
 
     pub fn is_pinned(&self, thread_id: &str) -> bool {

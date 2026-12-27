@@ -1,5 +1,6 @@
 //! Pure conversation transcript and streaming session projection (`[INV-DESK-03]`).
 
+use super::computer_use::{self, ComputerUse};
 use std::collections::HashMap;
 
 use nuo_protocol::{
@@ -359,6 +360,9 @@ pub fn format_tool_header(
     workspace_root: Option<&std::path::Path>,
     card: &ToolCard,
 ) -> String {
+    if let Some(title) = computer_use::label(&card.name) {
+        return title.into();
+    }
     let base = if let Some(spec) = resolve_tool_display(tool_display, &card.name) {
         let parsed = serde_json::from_str::<serde_json::Value>(&card.arguments).ok();
         let obj = parsed.as_ref().and_then(serde_json::Value::as_object);
@@ -603,10 +607,31 @@ impl UiViewState {
     }
 }
 
+/// Only the selected thread owns an MCP dialog. Closing it drops its snapshot.
+#[derive(Debug, Clone)]
+pub enum McpPanel {
+    Loading,
+    Reconnecting(String),
+    Ready(Vec<nuo_protocol::McpServerInfo>),
+    Unavailable,
+}
+
+impl McpPanel {
+    pub fn pending(&self) -> bool {
+        matches!(self, Self::Loading | Self::Reconnecting(_))
+    }
+}
+
 /// Active conversation view state for the currently subscribed thread.
 #[derive(Debug, Clone, Default)]
 pub struct SessionView {
     pub thread_id: Option<String>,
+    pub(super) blank_target: Option<super::SessionTarget>,
+    /// Only an explicit Send on the new thread page can schedule this handoff.
+    pub(crate) first_prompt: Option<String>,
+    pub(super) snapshot_received: bool,
+    pub(crate) computer: Option<ComputerUse>,
+    pub mcp_panel: Option<McpPanel>,
     pub provider: String,
     pub model: String,
     pub effort: Option<String>,
@@ -648,6 +673,15 @@ pub struct SessionView {
 impl SessionView {
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    pub fn transcript_empty(&self) -> bool {
+        self.messages.is_empty()
+            && self.streaming_text.is_empty()
+            && self.streaming_reasoning.is_empty()
+            && self.streaming_tools.is_empty()
+            && self.commands.is_empty()
+            && !self.is_streaming
     }
 
     /// Human-readable display label for the active agent, preferring `agent_name`
@@ -716,6 +750,8 @@ impl SessionView {
     /// preserving historical assistant tool calls paired with their `Role::Tool`
     /// results.
     pub fn apply_snapshot(&mut self, snap: &ThreadSnapshot) {
+        self.snapshot_received = true;
+        self.computer = None;
         if self.thread_id.as_deref() != Some(&snap.thread_id) {
             self.ui_view_state = UiViewState::default();
         }
@@ -760,6 +796,7 @@ impl SessionView {
 
     /// Append an optimistic user prompt message when the user submits.
     pub fn push_user_message(&mut self, text: String) {
+        self.computer = None;
         self.messages.push(ChatMessage {
             role: ChatRole::User,
             text,
@@ -775,6 +812,7 @@ impl SessionView {
 
     /// Apply a live [`RoundEvent`] for the active thread.
     pub fn apply_round_event(&mut self, thread_id: &str, event: &RoundEvent) {
+        ComputerUse::observe(&mut self.computer, event);
         match event {
             RoundEvent::SpeakerStarted {
                 agent_id,
@@ -917,6 +955,7 @@ impl SessionView {
             RoundEvent::ToolInputProgress { id, arguments, .. } => {
                 if let Some(args) = arguments
                     && let Some(card) = self.streaming_tools.iter_mut().find(|c| c.id == *id)
+                    && !computer_use::private(&card.name)
                 {
                     card.arguments = args.clone();
                 }
@@ -927,13 +966,18 @@ impl SessionView {
                 arguments,
             } => {
                 self.is_streaming = true;
+                let arguments = if computer_use::private(name) {
+                    String::new()
+                } else {
+                    arguments.clone()
+                };
                 if let Some(card) = self.streaming_tools.iter_mut().find(|c| c.id == *id) {
-                    card.arguments = arguments.clone();
+                    card.arguments = arguments;
                 } else {
                     self.streaming_tools.push(ToolCard {
                         id: id.clone(),
                         name: name.clone(),
-                        arguments: arguments.clone(),
+                        arguments,
                         status: ToolCardStatus::Running,
                         duration_ms: None,
                         output: String::new(),
@@ -1002,12 +1046,34 @@ impl SessionView {
                 structured,
                 duration_ms,
             } => {
+                let unconfirmed = computer_use::operation(name) == Some("act")
+                    && structured
+                        .structured_value()
+                        .is_none_or(|data| data["disposition"] != "dispatched");
                 let status = match structured {
                     ToolOutput::PermissionDenied { .. } => ToolCardStatus::Denied,
-                    other if other.is_error() => ToolCardStatus::Failed,
+                    other if other.is_error() || unconfirmed => ToolCardStatus::Failed,
                     _ => ToolCardStatus::Done,
                 };
+                let output = if computer_use::private(name) {
+                    match (computer_use::operation(name), status) {
+                        (_, ToolCardStatus::Denied) => "Permission denied.".into(),
+                        (Some("act"), ToolCardStatus::Done) => {
+                            "Input dispatched. Check the next capture for the effect.".into()
+                        }
+                        (Some("act"), _) => {
+                            "Delivery not confirmed. Check the window before retrying.".into()
+                        }
+                        (_, ToolCardStatus::Done) => {
+                            "Capture received. Images stay out of transcript exports.".into()
+                        }
+                        _ => "Capture failed.".into(),
+                    }
+                } else {
+                    output.clone()
+                };
                 let ui_view = match structured {
+                    _ if computer_use::private(name) => None,
                     ToolOutput::View { view, failed, .. } => {
                         Some(project_view(view).with_failed(*failed))
                     }
@@ -1016,7 +1082,7 @@ impl SessionView {
                 if let Some(card) = self.streaming_tools.iter_mut().find(|c| c.id == *id) {
                     card.status = status;
                     card.duration_ms = Some(*duration_ms);
-                    card.output = output.clone();
+                    card.output = output;
                     card.ui_view = ui_view;
                 } else {
                     self.streaming_tools.push(ToolCard {
@@ -1025,7 +1091,7 @@ impl SessionView {
                         arguments: String::new(),
                         status,
                         duration_ms: Some(*duration_ms),
-                        output: output.clone(),
+                        output,
                         ui_view,
                     });
                 }
@@ -1117,6 +1183,7 @@ impl SessionView {
                 self.pending_stdin = None;
             }
             RoundEvent::Error(err) => {
+                self.pending_permission = None;
                 self.flush_pending_stream();
                 self.active_speaker = None;
                 self.messages.push(ChatMessage {
@@ -1221,6 +1288,11 @@ fn project_messages(messages: &[Message]) -> Vec<ChatMessage> {
                 let mut attached = false;
                 for prev in out.iter_mut().rev() {
                     if let Some(card) = prev.tool_cards.iter_mut().find(|c| c.id == call_id) {
+                        if computer_use::private(&card.name) {
+                            card.output = "Private tool details omitted.".into();
+                            attached = true;
+                            break;
+                        }
                         card.output = output.clone();
                         card.ui_view = msg.ui_view.as_ref().map(project_view);
                         let is_failed = card.ui_view.as_ref().is_some_and(|v| v.failed);
@@ -1281,7 +1353,11 @@ fn project_messages(messages: &[Message]) -> Vec<ChatMessage> {
             .map(|call| ToolCard {
                 id: call.id.clone(),
                 name: call.name.clone(),
-                arguments: call.arguments.clone(),
+                arguments: if computer_use::private(&call.name) {
+                    String::new()
+                } else {
+                    call.arguments.clone()
+                },
                 status: ToolCardStatus::Done,
                 duration_ms: None,
                 output: String::new(),

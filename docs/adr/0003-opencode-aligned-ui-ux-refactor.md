@@ -32,7 +32,7 @@ compact 28px rows, and a unified composer card with anchored suggestions.
    `Palette` mirrors OpenCode's v2 palette (light/dark `bg-deep`/`bg-base`/
    `layer-1..3`, text/muted/faint, icon, hairline borders, overlay washes,
    accent + semantic states, composer/dialog fills, code fills, shadows) and
-   maps it onto `optics_ui::Theme` so built-in widgets, scrollbars, dialogs,
+   maps it onto `optics_app::ui::Theme` so built-in widgets, scrollbars, dialogs,
    palette, tabs, and toasts share one visual language. Views use `Palette`
    directly only for explicit surface hierarchy.
 2. **Shared layout metrics (`ui/layout.rs`)**:
@@ -64,8 +64,9 @@ compact 28px rows, and a unified composer card with anchored suggestions.
 6. **Dialogs and panels**:
    Settings uses a two-column layout (156px category nav + scroll content),
    model picker/connections/plugins use compact rows and inline metadata, and
-   all modals use the shared `optics_ui::patterns::Dialog` (Large/XLarge
-   presets) with the palette scrim. Inspector mirrors OpenCode's compact side
+   dialogs use `optics_app::ui::patterns::DialogSize` with themed surfaces.
+   The command palette and dialogs share a scrim in the modal band to
+   intercept clicks outside their panels. Inspector mirrors OpenCode's compact side
    panel (44px header, 24px tabs, hairline_left border, `bg-deep`).
 
 ## Discarded Alternatives (Negative Knowledge)

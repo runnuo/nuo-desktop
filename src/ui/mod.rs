@@ -1,23 +1,34 @@
 //! Immediate-mode `optics-ui` view layer (`[INV-DESK-03]`).
 //!
-//! The workbench can be exercised with `optics_ui::Ui::headless()` in CI.
+//! The workbench can be exercised with `optics_app::ui::Ui::headless()` in CI.
 
+pub(crate) mod capture_texture;
 mod chat;
 mod composer;
+mod computer_use;
+mod connections;
+mod dialogs;
+pub(crate) mod hints;
+mod home;
 pub mod icons;
 mod inspector;
 pub mod layout;
+pub(crate) mod listing_images;
 pub mod markdown;
+mod marketplace;
 mod overlays;
-mod sidebar;
+#[cfg(test)]
+mod preview;
+pub(crate) mod sidebar;
 pub mod theme;
 mod titlebar;
 pub mod view_renderer;
 mod workflows;
+mod workspace;
 
 use optics_app::Application;
-use optics_ui::patterns::{SplitOpts, split_handle};
-use optics_ui::{Align, Frame, Input, Insets, key};
+use optics_app::ui::patterns::{SplitOpts, split_handle};
+use optics_app::ui::{Align, Frame, Input, Insets, key};
 
 use crate::state::{AppState, UserAction};
 use crate::ui::layout::{INSPECTOR_MAX, INSPECTOR_MIN, LayoutMetrics, SIDEBAR_MAX, SIDEBAR_MIN};
@@ -27,14 +38,6 @@ fn project_name(path: &str) -> &str {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(path)
-}
-
-fn choose_workspace(actions: &mut Vec<UserAction>) {
-    if let Some(uri) = optics_window::pick_folder(Some("Select Nuo Workspace"))
-        && let Some(path) = optics_window::file_uri_to_path(&uri)
-    {
-        actions.push(UserAction::SetWorkspace(path));
-    }
 }
 
 // Frame::flex applies to the next node. Give the space its own node so
@@ -59,11 +62,21 @@ pub fn build(state: &mut AppState, frame: &mut Frame<'_>, input: &Input) -> Vec<
         state.accent,
     );
     state.icons.ensure(frame);
+    let captures = state.session.computer.as_ref();
+    state.listing_images.sync(state.discover.artwork.as_deref());
+    state.capture_textures.sync(
+        captures.map(|c| &c.before.png),
+        captures.and_then(|c| c.after.as_ref()).map(|c| &c.png),
+    );
     frame.set_text_scale(state.text_scale);
     frame.set_reduced_motion(state.reduced_motion);
 
     let has_overlay = state.modal_open() || state.find.open;
-    if has_overlay && !state.palette.open && input.pressed_keys().any(|ev| ev.key == key::ESCAPE) {
+    if (has_overlay
+        || (state.discover.active() && !frame.has_open_overlay() && input.preedit().is_none()))
+        && !state.palette.open
+        && input.pressed_keys().any(|ev| ev.key == key::ESCAPE)
+    {
         actions.push(UserAction::CloseTopOverlay);
         frame.consume_key(key::ESCAPE);
     }
@@ -72,6 +85,26 @@ pub fn build(state: &mut AppState, frame: &mut Frame<'_>, input: &Input) -> Vec<
     state.rails_compete = state.sidebar_open
         && state.inspector_open
         && (metrics.sidebar_w == 0.0 || metrics.inspector_w == 0.0);
+    frame
+        .stack()
+        .width(metrics.window_w)
+        .height(metrics.window_h)
+        .cross(Align::Stretch)
+        .show(|f| {
+            workbench(state, f, input, &mut actions, &metrics);
+            let above_panel = state.modal_open() || f.has_open_overlay();
+            state.hints.show(f, input, state.text_scale, above_panel);
+        });
+    actions
+}
+
+fn workbench(
+    state: &mut AppState,
+    frame: &mut Frame<'_>,
+    input: &Input,
+    actions: &mut Vec<UserAction>,
+    metrics: &LayoutMetrics,
+) {
     let root_p = theme::palette(frame);
 
     frame
@@ -81,12 +114,12 @@ pub fn build(state: &mut AppState, frame: &mut Frame<'_>, input: &Input) -> Vec<
         .gap(0.0)
         .bg(root_p.bg_base)
         .show(|f| {
-            titlebar::build(state, f, &mut actions, &metrics);
+            titlebar::build(state, f, actions, metrics);
 
             f.push_id("workbench");
             f.row().flex(1.0).cross(Align::Stretch).gap(0.0).show(|f| {
                 if metrics.sidebar_w > 0.0 {
-                    sidebar::build(state, f, &mut actions, metrics.sidebar_w);
+                    sidebar::build(state, f, actions, metrics.sidebar_w, input);
                     let mut width = metrics.sidebar_w;
                     let opts = SplitOpts {
                         stacked: false,
@@ -107,6 +140,14 @@ pub fn build(state: &mut AppState, frame: &mut Frame<'_>, input: &Input) -> Vec<
                     .cross(Align::Stretch)
                     .bg(main_p.bg_base)
                     .show(|f| {
+                        if state.discover.connections_page() {
+                            connections::build(state, f, actions, metrics);
+                            return;
+                        }
+                        if state.discover.active() {
+                            marketplace::build(state, f, actions, metrics);
+                            return;
+                        }
                         f.row()
                             .flex(1.0)
                             .align(Align::Center)
@@ -117,30 +158,24 @@ pub fn build(state: &mut AppState, frame: &mut Frame<'_>, input: &Input) -> Vec<
                                     .cross(Align::Stretch)
                                     .show(|f| {
                                         if state.session.thread_id.is_none() {
-                                            chat::welcome(state, f, &mut actions, &metrics);
+                                            home::build(state, f, input, actions, metrics);
                                             return;
                                         }
-                                        chat::build(state, f, &mut actions, &metrics);
+                                        chat::build(state, f, actions, metrics);
                                         f.column()
                                             .cross(Align::Stretch)
                                             .gap(6.0)
-                                            .padding(Insets::trbl(0.0, 0.0, 16.0, 0.0))
+                                            .padding(Insets::trbl(0.0, 0.0, 10.0, 0.0))
                                             .show(|f| {
                                                 overlays::checkpoints(
                                                     metrics.dock_w,
                                                     state,
                                                     f,
-                                                    &mut actions,
+                                                    actions,
                                                 );
-                                                composer::build(
-                                                    state,
-                                                    f,
-                                                    input,
-                                                    &mut actions,
-                                                    &metrics,
-                                                );
+                                                composer::build(state, f, input, actions, metrics);
                                             });
-                                        if chat::empty(state) && metrics.window_h >= 610.0 {
+                                        if state.session.transcript_empty() {
                                             flex_spacer(f);
                                         }
                                     });
@@ -159,16 +194,14 @@ pub fn build(state: &mut AppState, frame: &mut Frame<'_>, input: &Input) -> Vec<
                     if split_handle(f, "inspector_split", &mut width, &opts) {
                         actions.push(UserAction::SetInspectorWidth(metrics.window_w - width));
                     }
-                    inspector::build(state, f, &mut actions, metrics.inspector_w);
+                    inspector::build(state, f, actions, metrics.inspector_w);
                 }
             });
             f.pop_id();
 
-            overlays::modals(state, f, input, &mut actions);
+            overlays::modals(state, f, input, actions);
             state.toasts.show(f);
         });
-
-    actions
 }
 
 #[cfg(test)]
@@ -183,7 +216,7 @@ mod tests {
         PermissionRequest, PluginAdmission, PluginKind, StdinRequest, UserQuestion,
         UserQuestionOption, UserQuestionRequest,
     };
-    use optics_ui::{Ui, key, mods};
+    use optics_app::ui::{Ui, key, mods};
 
     fn demo_model() -> ModelOption {
         ModelOption {
@@ -362,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_rich_timeline_tabs_queue_and_todos_render_cleanly() {
+    fn headless_rich_timeline_queue_and_todos_render_cleanly() {
         let mut ui = Ui::headless().expect("headless UI");
         let mut state = AppState::new(&StartupMode::Local, None, Vec::new());
         state.connection = crate::state::ConnectionState::Ready {
@@ -372,7 +405,7 @@ mod tests {
         state.threads = vec![
             ThreadItem {
                 id: "t-1".into(),
-                title: "Rich session".into(),
+                title: "Rich thread".into(),
                 workspace: "/tmp/workspace".into(),
                 status: "Running".into(),
                 message_count: 4,
@@ -380,7 +413,7 @@ mod tests {
             },
             ThreadItem {
                 id: "t-2".into(),
-                title: "Second session".into(),
+                title: "Second thread".into(),
                 workspace: "/tmp/workspace".into(),
                 status: "Idle".into(),
                 message_count: 1,
@@ -388,8 +421,8 @@ mod tests {
             },
         ];
         state.pinned_threads = vec!["t-2".into()];
-        state.tabs.focus("t-1", Some("Rich session"));
-        state.tabs.focus("t-2", Some("Second session"));
+        state.tabs.focus("t-1", Some("Rich thread"));
+        state.tabs.focus("t-2", Some("Second thread"));
         state.tabs.active = 0;
         state.session.thread_id = Some("t-1".into());
         state.session.provider = "anthropic".into();
@@ -475,6 +508,10 @@ mod tests {
         let mut ui = Ui::headless().unwrap();
         let mut state = AppState::default();
         let before = serde_json::to_value(state.config_snapshot()).unwrap();
+        state.connection = crate::state::ConnectionState::Ready {
+            kind: crate::state::ActiveBackendKind::LocalDaemon,
+            endpoint: "test".into(),
+        };
         state.desktop_plugins.active.push("review".into());
         let _ = crate::state::reducer::apply_event(
             &mut state,
@@ -595,16 +632,16 @@ mod tests {
         state.threads = (1..=4)
             .map(|i| ThreadItem {
                 id: format!("t-{i}"),
-                title: format!("Session {i}"),
+                title: format!("Thread {i}"),
                 workspace: "/tmp/workspace".into(),
                 status: "Idle".into(),
                 message_count: i,
                 updated_at: i as u64,
             })
             .collect();
-        state.tabs.focus("t-1", Some("Session 1"));
-        state.tabs.focus("t-2", Some("Session 2"));
-        state.tabs.focus("t-3", Some("Session 3"));
+        state.tabs.focus("t-1", Some("Thread 1"));
+        state.tabs.focus("t-2", Some("Thread 2"));
+        state.tabs.focus("t-3", Some("Thread 3"));
         state.session.thread_id = Some("t-1".into());
         state.session.model = "claude-sonnet".into();
         state.session.messages = vec![ChatMessage {
@@ -634,11 +671,11 @@ mod tests {
         state.text_scale = 1.5;
         for i in 0..16 {
             state.tabs.focus(
-                &format!("session-{i}"),
-                Some("Long session title for tab sizing"),
+                &format!("thread-{i}"),
+                Some("Long thread title from a previous visit"),
             );
         }
-        state.session.thread_id = Some("session-15".into());
+        state.session.thread_id = Some("thread-15".into());
         for (w, toggle, expected) in [
             (760., None, (320., 0.)),
             (760., Some(UserAction::ToggleInspector), (0., 320.)),
@@ -701,8 +738,16 @@ mod tests {
         );
     }
 
-    fn click_named(ui: &mut Ui, state: &mut AppState, name: &str) -> Vec<UserAction> {
-        use optics_ui::MouseButton;
+    pub(super) fn installed_capture(name: &str) -> serde_json::Value {
+        let root =
+            std::env::var_os("NUO_TEST_CLIENT_EVIDENCE").expect("installed workflow captures");
+        let file = std::path::PathBuf::from(root).join(name);
+        let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    pub(super) fn click_named(ui: &mut Ui, state: &mut AppState, name: &str) -> Vec<UserAction> {
+        use optics_app::ui::MouseButton;
         let input = Input::new((1118., 740.), 1. / 60.);
         ui.frame(&input, |f| build(state, f, &input));
         let snap = ui.snapshot().unwrap();
@@ -711,7 +756,7 @@ mod tests {
             .into_iter()
             .filter(|n| n.name.as_deref() == Some(name))
             .max_by(|a, b| a.bounds.w.total_cmp(&b.bounds.w))
-            .unwrap()
+            .expect("named control in rendered frame")
             .bounds;
         ui.activate(&snap).unwrap();
         let mut actions = Vec::new();
@@ -730,12 +775,121 @@ mod tests {
     }
 
     #[test]
-    fn starter_click_populates_an_editable_draft_without_submitting() {
+    fn navigation_stays_in_sidebar_and_workspace_sits_below_editor() {
+        use crate::state::{ActiveBackendKind, ConnectionState};
         let mut ui = Ui::headless().unwrap();
-        let mut state = AppState::new(&StartupMode::Local, None, Vec::new());
-        state.session.thread_id = Some("a".into());
-        assert!(click_named(&mut ui, &mut state, "Explore").is_empty());
-        assert!(state.composer_buf.as_str().starts_with("Explain"));
+        let mut state = AppState::new(&StartupMode::Local, None, vec![]);
+        state.connection = ConnectionState::Ready {
+            kind: ActiveBackendKind::Local,
+            endpoint: "local".into(),
+        };
+        state.tabs.focus("a", Some("Previous title"));
+        state.tabs.focus("b", Some("Selected title"));
+        for id in [None, Some("b")] {
+            state.session.thread_id = id.map(str::to_owned);
+            let input = Input::new((1118., 740.), 1. / 60.);
+            ui.frame(&input, |f| build(&mut state, f, &input));
+            let nodes = ui.snapshot().unwrap().accessibility_nodes();
+            for removed in [
+                "Previous title",
+                "Selected title",
+                "Explain",
+                "Review",
+                "Plan",
+                "Recent threads",
+                "New thread in",
+            ] {
+                assert!(
+                    !nodes.iter().any(|n| n.name.as_deref() == Some(removed)),
+                    "{removed}"
+                );
+            }
+            let bounds = |name| {
+                nodes
+                    .iter()
+                    .find(|n| n.name.as_deref() == Some(name))
+                    .unwrap()
+                    .bounds
+            };
+            let editor = bounds(if id.is_some() {
+                "composer_input"
+            } else {
+                "home_draft"
+            });
+            assert!(bounds("Change workspace").y > editor.y + editor.h);
+        }
+    }
+
+    #[test]
+    fn workspace_menu_uses_real_session_folder_and_keeps_local_and_server_pickers_separate() {
+        use crate::state::{ActiveBackendKind, ConnectionState};
+        for kind in [
+            ActiveBackendKind::Local,
+            ActiveBackendKind::LocalDaemon,
+            ActiveBackendKind::Remote,
+        ] {
+            let mut ui = Ui::headless().unwrap();
+            let mut state = AppState::new(&StartupMode::Local, None, vec![]);
+            state.connection = ConnectionState::Ready {
+                kind,
+                endpoint: "test".into(),
+            };
+            state.workspace_path = "/base".into();
+            for path in ["/project/one", "/project/two", "/project/two"] {
+                state.threads.push(ThreadItem {
+                    id: state.threads.len().to_string(),
+                    title: "Notes".into(),
+                    workspace: path.into(),
+                    message_count: 0,
+                    status: "Idle".into(),
+                    updated_at: 1,
+                });
+            }
+            assert!(click_named(&mut ui, &mut state, "Change workspace").is_empty());
+            assert_eq!(
+                click_named(&mut ui, &mut state, "/project/one"),
+                [UserAction::SetWorkspace("/project/one".into())]
+            );
+            state.session.thread_id = Some("0".into());
+            assert!(click_named(&mut ui, &mut state, "Change workspace").is_empty());
+            let nodes = ui.snapshot().unwrap().accessibility_nodes();
+            let has = |name| nodes.iter().any(|n| n.name.as_deref() == Some(name));
+            assert!(has("New thread in") && has("/project/one") && !has("/base"));
+            assert_eq!(has("Choose folder…"), kind != ActiveBackendKind::Remote);
+            assert_eq!(has("server_path"), kind == ActiveBackendKind::Remote);
+            assert_eq!(
+                click_named(&mut ui, &mut state, "/project/two"),
+                [UserAction::SwitchWorkspace("/project/two".into())]
+            );
+        }
+    }
+
+    #[test]
+    fn typing_a_server_path_and_confirming_never_submits_chat_text() {
+        use crate::state::{ActiveBackendKind, ConnectionState};
+        let mut ui = Ui::headless().unwrap();
+        let mut state = AppState::new(&StartupMode::Local, None, vec![]);
+        state.connection = ConnectionState::Ready {
+            kind: ActiveBackendKind::Remote,
+            endpoint: "test".into(),
+        };
+        state.session.thread_id = Some("0".into());
+        state.composer_buf.set("unfinished");
+        assert!(click_named(&mut ui, &mut state, "Change workspace").is_empty());
+        assert!(click_named(&mut ui, &mut state, "server_path").is_empty());
+        let mut frame = |input: &Input| {
+            let actions = ui.frame(input, |f| build(&mut state, f, input));
+            let snapshot = ui.snapshot().unwrap();
+            ui.activate(&snapshot).unwrap();
+            actions
+        };
+        let input = || Input::new((1118., 740.), 1. / 60.);
+        assert!(frame(input().set_text("/srv/工作目录")).is_empty());
+        assert_eq!(
+            frame(input().push_key(key::RETURN, true, false)),
+            [UserAction::SwitchWorkspace("/srv/工作目录".into())]
+        );
+        assert_eq!(state.composer_buf.as_str(), "unfinished");
     }
 
     #[test]
@@ -743,7 +897,7 @@ mod tests {
         let mut ui = Ui::headless().unwrap();
         let mut state = AppState::new(&StartupMode::Local, None, Vec::new());
         assert_eq!(
-            click_named(&mut ui, &mut state, "Connect to a backend"),
+            click_named(&mut ui, &mut state, "Choose run mode"),
             [UserAction::ToggleConnectionPanel]
         );
         state.connection = crate::state::ConnectionState::Connecting {
@@ -755,7 +909,7 @@ mod tests {
             endpoint: "in-process".into(),
         };
         assert_eq!(
-            click_named(&mut ui, &mut state, "New session"),
+            click_named(&mut ui, &mut state, "New thread"),
             [UserAction::CreateThread]
         );
         assert_eq!(
@@ -769,11 +923,264 @@ mod tests {
     }
 
     #[test]
+    fn new_thread_is_stable_and_does_not_add_an_empty_history_row() {
+        use crate::state::{ActiveBackendKind, ConnectionState, reducer};
+        let mut ui = Ui::headless().unwrap();
+        let mut state = AppState::new(&StartupMode::Local, None, Vec::new());
+        state.connection = ConnectionState::Ready {
+            kind: ActiveBackendKind::Local,
+            endpoint: "local".into(),
+        };
+        state.threads.push(ThreadItem {
+            id: "old".into(),
+            title: "Old empty thread".into(),
+            workspace: "/projects/demo".into(),
+            message_count: 0,
+            status: "Idle".into(),
+            updated_at: 1,
+        });
+        state.home_draft.set("my first message");
+        let shortcut = crate::shortcut_action(&state, crate::GlobalShortcut::NewThread).unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                click_named(&mut ui, &mut state, "New thread"),
+                [UserAction::CreateThread]
+            );
+            assert!(reducer::apply_action(&mut state, shortcut.clone()).is_empty());
+            let nodes = ui.snapshot().unwrap().accessibility_nodes();
+            assert!(!nodes.iter().any(|n| matches!(
+                n.name.as_deref(),
+                Some("Old empty thread" | "demo" | "Thread ready")
+            )));
+        }
+        assert_eq!(state.home_draft.as_str(), "my first message");
+        assert!(state.opening_draft.is_none());
+        assert!(
+            !reducer::palette_commands(&state)
+                .iter()
+                .any(|c| matches!(c, crate::ShellCommand::OpenThread { .. }))
+        );
+        assert_eq!(
+            click_named(&mut ui, &mut state, "Connect provider"),
+            [UserAction::OpenModelPicker]
+        );
+        assert!(reducer::apply_action(&mut state, UserAction::SubmitDraft).is_empty());
+        assert!(state.show_model_picker);
+        assert_eq!(state.home_draft.as_str(), "my first message");
+        assert!(click_named(&mut ui, &mut state, "Use provider").is_empty());
+        state.local_provider.key.set("offline-key");
+        assert!(click_named(&mut ui, &mut state, "Anthropic").is_empty());
+        assert!(state.local_provider.key.as_str().is_empty());
+        state.local_provider.key.set("offline-key");
+        assert_eq!(
+            click_named(&mut ui, &mut state, "Use provider"),
+            [UserAction::ConfigureLocalProvider]
+        );
+        assert!(
+            !format!("{:?}", ui.snapshot().unwrap().accessibility_nodes()).contains("offline-key")
+        );
+        assert!(
+            !serde_json::to_string(&state.config_snapshot())
+                .unwrap()
+                .contains("offline-key")
+        );
+        reducer::apply_action(&mut state, UserAction::CloseTopOverlay);
+        assert!(state.local_provider.key.as_str().is_empty());
+        assert_eq!(state.home_draft.as_str(), "my first message");
+    }
+
+    #[test]
+    fn home_enter_submits_once_after_composition_and_keeps_draft_until_ack() {
+        use crate::state::{ActiveBackendKind, BackendCmd, ConnectionState, UiEvent, reducer};
+        let mut ui = Ui::headless().unwrap();
+        let mut state = AppState::new(&StartupMode::Local, None, vec![]);
+        state.connection = ConnectionState::Ready {
+            kind: ActiveBackendKind::LocalDaemon,
+            endpoint: "local".into(),
+        };
+        assert!(click_named(&mut ui, &mut state, "home_draft").is_empty());
+        let mut frame = |input: &Input| {
+            let actions = ui.frame(input, |f| build(&mut state, f, input));
+            let snap = ui.snapshot().unwrap();
+            ui.activate(&snap).unwrap();
+            actions
+        };
+        let input = || Input::new((1118., 740.), 1. / 60.);
+        assert!(frame(&input()).is_empty());
+        assert!(frame(input().set_text("搜索")).is_empty());
+        assert!(
+            frame(
+                input()
+                    .set_preedit("测", 3, 0, 0)
+                    .push_key(key::RETURN, true, false)
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            frame(input().push_key(key::RETURN, true, false)),
+            [UserAction::SubmitDraft]
+        );
+        let draft = state.home_draft.as_str().into_owned();
+        assert!(draft.contains("搜索"), "{draft:?}");
+        assert!(
+            !serde_json::to_string(&state.config_snapshot())
+                .unwrap()
+                .contains("搜索")
+        );
+        let cmds = reducer::apply_action(&mut state, UserAction::SubmitDraft);
+        let [
+            BackendCmd::CreateThread {
+                draft_id: Some(id), ..
+            },
+        ] = cmds.as_slice()
+        else {
+            unreachable!()
+        };
+        assert!(reducer::apply_action(&mut state, UserAction::SubmitDraft).is_empty());
+        let ack = reducer::apply_event(
+            &mut state,
+            UiEvent::ThreadSubscribed {
+                thread_id: "fresh".into(),
+                draft_id: Some(*id),
+            },
+        );
+        assert!(matches!(ack.as_slice(), [BackendCmd::SaveConfig(_)]));
+        assert_eq!(state.composer_buf.as_str(), draft);
+        assert!(state.home_draft.as_str().is_empty());
+    }
+
+    #[test]
+    fn plugins_and_workflows_open_from_sidebar() {
+        use crate::state::{ActiveBackendKind, ConnectionState, PluginTab};
+        let mut ui = Ui::headless().unwrap();
+        let mut state = AppState::new(&StartupMode::LocalDaemon, None, vec![]);
+        state.connection = ConnectionState::Ready {
+            kind: ActiveBackendKind::LocalDaemon,
+            endpoint: "ipc".into(),
+        };
+        assert_eq!(
+            click_named(&mut ui, &mut state, "Extensions"),
+            [UserAction::Discover(
+                crate::state::discover::DiscoverAction::Resume
+            )]
+        );
+        assert_eq!(
+            click_named(&mut ui, &mut state, "Workflows"),
+            [UserAction::OpenPluginTab(PluginTab::Workflows)]
+        );
+    }
+
+    #[test]
+    fn session_options_pin_without_changing_session_and_request_delete() {
+        let mut ui = Ui::headless().unwrap();
+        let mut state = AppState::default();
+        state.threads.push(ThreadItem {
+            id: "a".into(),
+            title: "Notes".into(),
+            workspace: "/project".into(),
+            message_count: 1,
+            status: "Idle".into(),
+            updated_at: 1,
+        });
+        state.session.thread_id = Some("a".into());
+        assert!(click_named(&mut ui, &mut state, "Options for Notes").is_empty());
+        assert_eq!(
+            click_named(&mut ui, &mut state, "Pin thread"),
+            [UserAction::TogglePinThread("a".into())]
+        );
+        assert!(click_named(&mut ui, &mut state, "Options for Notes").is_empty());
+        assert_eq!(
+            click_named(&mut ui, &mut state, "Delete thread"),
+            [UserAction::RequestDelete("a".into())]
+        );
+    }
+
+    #[test]
+    fn home_agent_picker_selects_a_trusted_agent_for_the_next_thread() {
+        use crate::state::{ActiveBackendKind, BackendCmd, ConnectionState, reducer};
+        let mut ui = Ui::headless().unwrap();
+        let mut state = AppState::new(&StartupMode::LocalDaemon, None, vec![]);
+        state.connection = ConnectionState::Ready {
+            kind: ActiveBackendKind::LocalDaemon,
+            endpoint: "ipc".into(),
+        };
+        state.server_plugins.push(PluginSummary {
+            version: None,
+            description: None,
+            keywords: vec![],
+            kind: PluginKind::Agent,
+            id: "review".into(),
+            name: "Reviewer".into(),
+            runtime: "data".into(),
+            admission: PluginAdmission::Trusted,
+        });
+        assert!(click_named(&mut ui, &mut state, "Next · Server default").is_empty());
+        let choice = click_named(&mut ui, &mut state, "Reviewer");
+        assert_eq!(choice, [UserAction::SelectRole(Some("review".into()))]);
+        for action in choice {
+            reducer::apply_action(&mut state, action);
+        }
+        state.home_draft.set("Review this workspace");
+        let cmds = reducer::apply_action(&mut state, UserAction::SubmitDraft);
+        assert!(
+            matches!(cmds.as_slice(),[BackendCmd::CreateThread{role:Some(role),..}] if role=="review")
+        );
+    }
+
+    #[test]
+    fn home_handles_scaled_text_and_long_project_paths() {
+        let mut state = AppState::new(&StartupMode::Local, None, vec![]);
+        state.workspace_path = "/projects/很长的工作目录".repeat(10).into();
+        state.text_scale = 1.5;
+        let mut ui = Ui::headless().unwrap();
+        for kind in [
+            None,
+            Some(crate::state::ActiveBackendKind::Local),
+            Some(crate::state::ActiveBackendKind::LocalDaemon),
+        ] {
+            state.managed = kind == Some(crate::state::ActiveBackendKind::LocalDaemon);
+            if state.managed {
+                state.selected_role = Some("developer".into());
+            }
+            if let Some(kind) = kind {
+                state.connection = crate::state::ConnectionState::Ready {
+                    kind,
+                    endpoint: "ipc".into(),
+                };
+            }
+            let input = Input::new((760., 520.), 1. / 60.);
+            ui.frame(&input, |f| build(&mut state, f, &input));
+            assert!(ui.stats().overflow.is_empty(), "{:?}", ui.stats().overflow);
+            let snapshot = ui.snapshot().unwrap();
+            let nodes = snapshot.accessibility_nodes();
+            assert!(!nodes.iter().any(|n| n.name.as_deref() == Some("Providers")));
+            let button = nodes
+                .iter()
+                .find(|n| {
+                    n.name.as_deref()
+                        == Some(if kind.is_none() {
+                            "Choose run mode"
+                        } else {
+                            "Connect provider"
+                        })
+                        && n.bounds.x > 240.
+                })
+                .unwrap();
+            assert!(
+                button.bounds.x + button.bounds.w <= 760.
+                    && button.bounds.y + button.bounds.h <= 520.,
+                "{:?}",
+                button.bounds
+            );
+        }
+    }
+
+    #[test]
     fn markdown_wraps_before_flex_clips_the_transcript() {
         let mut ui = Ui::headless().unwrap();
         let input = Input::new((760., 520.), 1. / 60.);
         let paragraph =
-            "Keep a separate draft for every session and restore it when switching back.";
+            "Keep a separate draft for every thread and restore it when switching back.";
         let mut height = |width| {
             ui.frame(&input, |f| {
                 f.set_text_scale(1.25);

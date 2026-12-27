@@ -17,3 +17,9 @@ verification. Keep incident history intact when updating a procedure.
 Use an index only to help readers choose a path. Avoid hand-maintained file
 inventories. Preserve decision registers and other records with independent
 metadata. On moves, update inbound links, fragments, checks and packaging.
+
+## Language
+
+This is an international project. Write all documentation and code comments in
+English. Only `README` files may add a Chinese companion using the `.zh.md`
+suffix (`README.zh.md`).

@@ -27,26 +27,35 @@ nuo-ui-view = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2" }
 nuo-model-wire = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2" }
 
 # Optics native GPU 2D/UI stack (Linux/Wayland primary target for M0/M1)
-optics-app = { features = ["static"], git = "https://github.com/ming2k/optics", tag = "v0.0.122" }
-optics-ui = { git = "https://github.com/ming2k/optics", tag = "v0.0.122" }
-optics-window = { git = "https://github.com/ming2k/optics", tag = "v0.0.122" }
+optics-app = { features = ["static"], git = "https://github.com/ming2k/optics", tag = "v0.0.128" }
 
 async-trait = "0.1"
+ring = "0.17"
+url = "2"
+tempfile = "3"
+semver = "1"
+toml = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "sync", "time", "process"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [build-dependencies]
-optics-build = { git = "https://github.com/ming2k/optics", tag = "v0.0.122" }
+optics-build = { git = "https://github.com/ming2k/optics", tag = "v0.0.128" }
 
 [dev-dependencies]
 nuo-host = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2", features = ["test-path-override"] }
-tempfile = "3"
+
 
 [lints.rust]
 unsafe_code = "deny"
+deprecated = "deny"
 
 [lints.clippy]
 unwrap_used = "deny"

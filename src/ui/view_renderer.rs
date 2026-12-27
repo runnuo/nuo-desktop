@@ -3,7 +3,7 @@
 //! Translates any pure-data [`UiView`] emitted by a Tool Plugin into compact
 //! OpenCode-aligned native `optics-ui` widgets with zero tool-name hardcoding,
 //! zero WebViews, stateful sections/trees/tabs, semantic colors, and full
-//! `optics_ui::Ui::headless()` testability.
+//! `optics_app::ui::Ui::headless()` testability.
 
 mod diff;
 
@@ -11,7 +11,7 @@ use nuo_ui_view::{
     ShellStream, ShellTermination, StackDirection, UiIntent, UiKeyValue, UiListItem, UiNode,
     UiTone, UiTreeNode, UiView,
 };
-use optics_ui::{Align, Color, FontFamily, Frame, Style};
+use optics_app::ui::{Align, Color, FontFamily, Frame, Style};
 
 use crate::platform::plugins::{DesktopPlugins, ListIntent, Tabs};
 use crate::state::UserAction;
@@ -902,7 +902,7 @@ fn format_numbered_lines(content: &str, start_line: Option<usize>) -> String {
 mod tests {
     use super::*;
     use nuo_ui_view::{PatchOp, UI_VIEW_SCHEMA_VERSION, UiTab, UiTerminalLine};
-    use optics_ui::{Input, Ui};
+    use optics_app::ui::{Input, Ui};
 
     #[test]
     fn headless_renders_all_ui_view_primitives() {
@@ -1050,7 +1050,7 @@ mod tests {
         view: &UiView,
         plugins: &DesktopPlugins,
         width: f32,
-    ) -> Vec<optics_ui::A11yNode> {
+    ) -> Vec<optics_app::ui::A11yNode> {
         let mut ui = Ui::headless().unwrap();
         let mut actions = Vec::new();
         let state = UiViewState::default();
@@ -1071,6 +1071,33 @@ mod tests {
         assert!(ui.stats().overflow.is_empty());
         assert_eq!(ui.stats().duplicate_count, 0);
         ui.snapshot().unwrap().accessibility_nodes()
+    }
+
+    #[test]
+    #[ignore = "requires NUO_TEST_CLIENT_EVIDENCE from the installed review workflow"]
+    fn installed_report_is_readable_without_actions() {
+        let capture = crate::ui::tests::installed_capture("view.json");
+        let mut view: UiView = serde_json::from_value(capture).unwrap();
+        assert!(view.is_valid());
+        assert_eq!(view.fallback, "Draft retained");
+        let names = |view: &UiView, width| {
+            render_snapshot(view, &DesktopPlugins::default(), width)
+                .into_iter()
+                .filter_map(|node| node.name)
+                .collect::<Vec<_>>()
+        };
+        for width in [330., 700.] {
+            assert_eq!(names(&view, width), ["Draft retained"]);
+        }
+        // The real report has identical text and fallback. Distinguish the
+        // two paths before simulating an unsupported schema or node.
+        view.fallback = "Plain review".into();
+        assert_eq!(names(&view, 330.), ["Draft retained"]);
+        view.version = UI_VIEW_SCHEMA_VERSION + 1;
+        assert_eq!(names(&view, 330.), ["Plain review"]);
+        view.version = UI_VIEW_SCHEMA_VERSION;
+        view.root = UiNode::Unknown;
+        assert_eq!(names(&view, 700.), ["Plain review"]);
     }
 
     #[test]

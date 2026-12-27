@@ -38,8 +38,8 @@ persisted accessibility/layout preferences without reaching around `optics`.
    `state::settings` holds `ThemeMode`, accent, layout, and tab selectors;
    `state::mod` holds `TabBarState`, palette/find state, settings, local
    follow-up queue, and persisted config snapshots; `reducer` folds every
-   `UiEvent` / `UserAction` without IO. Views live under `ui/` and only call
-   `optics-ui` builders and `optics-window` dialogs.
+   `UiEvent` / `UserAction` without IO. Views under `ui/` use the builders in
+   `optics_app::ui` and native dialogs from `optics_app::window`.
 3. **Pre-fold global shortcuts via `AppBuilder::on_event`**:
    `platform::shortcuts` classifies key edges from the optics event seam and
    drops claimed chords before the UI fold. The main loop drains the queued

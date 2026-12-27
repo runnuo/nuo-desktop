@@ -20,6 +20,7 @@ pub(super) enum Command {
     },
     Subscribe {
         target: ThreadTarget,
+        draft_id: Option<uuid::Uuid>,
         project: Option<PathBuf>,
     },
     Unsubscribe,
@@ -35,6 +36,15 @@ pub(super) enum Socket {
 }
 
 impl Socket {
+    /// Only a native connection has owner IPC privileges. A discovered
+    /// loopback WebSocket has the same permissions as an explicit WebSocket.
+    pub(super) fn kind(&self) -> ActiveBackendKind {
+        match self {
+            Self::Native(_) => ActiveBackendKind::LocalDaemon,
+            Self::Ws(_) => ActiveBackendKind::Remote,
+        }
+    }
+
     async fn ws(url: &str, token: Option<&str>) -> Result<Self, String> {
         let session = websocket::dial(url, token, Default::default()).await?;
         Ok(Self::Ws(Box::new(session)))
@@ -50,22 +60,26 @@ impl Socket {
                 }
             }
         }
-        let info = info.ok_or("nuo-server is not running")?;
+        Self::dial_local(info.ok_or("nuo-server is not running")?).await
+    }
+
+    pub(super) async fn dial_local(info: discovery::Discovery) -> Result<(String, Self), String> {
         info.check_protocol()?;
-        let label = if info.port > 0 {
-            format!("127.0.0.1:{}", info.port)
-        } else {
-            "local UDS".into()
-        };
-        if let Some(endpoint) = info.local_endpoint.clone()
+        if let Some(endpoint) = info.local_endpoint
             && let Ok(io) = nuo_host::ipc::connect(&endpoint).await
         {
-            return Ok((label, Self::Native(Framed::new(io, NativeWireCodec))));
+            return Ok((
+                endpoint.to_string(),
+                Self::Native(Framed::new(io, NativeWireCodec)),
+            ));
         }
         if info.port == 0 {
             return Err("local IPC unavailable".into());
         }
-        let socket = Self::ws(&format!("ws://{label}/"), info.token.as_deref()).await?;
+        // The private discovery record carries the local listener's own
+        // token. Never send a remote profile or NUO_TOKEN to a fallback port.
+        let label = format!("ws://127.0.0.1:{}", info.port);
+        let socket = Self::ws(&format!("{label}/"), info.token.as_deref()).await?;
         Ok((label, socket))
     }
     pub(super) async fn open(
@@ -85,7 +99,7 @@ impl Socket {
         .await
         .map_err(|_| "desktop connection timed out")?
     }
-    async fn handshake(&mut self) -> Result<ServerHelloInfo, String> {
+    pub(super) async fn handshake(&mut self) -> Result<ServerHelloInfo, String> {
         self.send(Wire::hello(
             env!("CARGO_PKG_VERSION"),
             Default::default(),
@@ -100,7 +114,7 @@ impl Socket {
             .map_err(|_| "Hello timed out")??;
         ServerHelloInfo::decode(frame).map_err(|e| format!("handshake failed: {e:?}"))
     }
-    async fn send(&mut self, frame: Wire) -> Result<(), String> {
+    pub(super) async fn send(&mut self, frame: Wire) -> Result<(), String> {
         timeout(DEADLINE, async {
             match self {
                 Self::Native(io) => io.send(frame).await.map_err(|e| e.to_string()),
@@ -113,7 +127,7 @@ impl Socket {
         .await
         .map_err(|_| "Wire send timed out")?
     }
-    async fn recv(&mut self) -> Result<WireFrame, String> {
+    pub(super) async fn recv(&mut self) -> Result<WireFrame, String> {
         const EOF: &str = "server closed connection unexpectedly";
         match self {
             Self::Native(io) => io.next().await.ok_or(EOF)?.map_err(|e| e.to_string()),
@@ -152,6 +166,8 @@ impl Socket {
         // The desktop owns a single view. Serialize switches through their
         // acknowledgements so even A -> B -> A retires the right route.
         let mut subscribing = None;
+        // Correlate the local draft with this request only. No draft data goes on Wire.
+        let mut opening_draft = None;
         let mut deadline = tokio::time::Instant::now();
         let mut id = 0u64;
         let mut phase = hello.phase;
@@ -175,7 +191,11 @@ impl Socket {
                             };
                             Wire::Request { thread_id, request }
                         }
-                        Command::Subscribe { target, project } => {
+                        Command::Subscribe {
+                            target,
+                            project,
+                            draft_id,
+                        } => {
                             if let Some(thread_id) = generations.sole_thread() {
                                 generations.retire(&thread_id);
                                 if let Err(err) = self.send(Wire::Unsubscribe { thread_id }).await {
@@ -183,6 +203,7 @@ impl Socket {
                                 }
                             }
                             subscribing = Some(id);
+                            opening_draft = draft_id;
                             deadline = tokio::time::Instant::now() + DEADLINE;
                             Wire::Subscribe {
                                 request_id: id,
@@ -249,11 +270,14 @@ impl Socket {
                     message,
                     code,
                 } => {
+                    let error = code.map_or_else(|| message.clone(), |c| format!("{c}: {message}"));
                     if request_id.is_some() && request_id == subscribing {
                         subscribing = None;
-                    }
-                    let error = code.map_or_else(|| message.clone(), |c| format!("{c}: {message}"));
-                    if let Some(tx) = request_id.and_then(|id| pending.remove(&id)) {
+                        if let Some(tx) = &events {
+                            tx.subscription_failed(opening_draft.take(), error, &wake)
+                                .await;
+                        }
+                    } else if let Some(tx) = request_id.and_then(|id| pending.remove(&id)) {
                         let _ = tx.send(Err(error));
                     } else {
                         notify(error).await
@@ -271,15 +295,18 @@ impl Socket {
                     request_id,
                     thread_id,
                     generation,
-                    phase,
+                    phase: _,
                 } if subscribing == Some(request_id)
                     && generations.accept(&thread_id, generation) =>
                 {
                     subscribing = None;
                     if let Some(tx) = &events {
-                        forward_agent_response(
+                        send_and_wake(
                             tx,
-                            AgentResponse::ThreadSubscribed { thread_id, phase },
+                            UiEvent::ThreadSubscribed {
+                                thread_id,
+                                draft_id: opening_draft.take(),
+                            },
                             &wake,
                         )
                         .await
@@ -294,20 +321,51 @@ impl Socket {
                         generations.retire(&thread_id);
                         continue;
                     }
-                    if let AgentResponse::ThreadPhase(update) = &response
-                        && let nuo_protocol::ThreadPhase::Failed { message, .. } = &update.phase
-                    {
-                        generations.retire(&thread_id);
-                        notify(message.clone()).await;
+                    if let AgentResponse::ThreadPhase(update) = response {
+                        if update.thread_id != thread_id {
+                            continue;
+                        }
+                        if matches!(update.phase, nuo_protocol::ThreadPhase::Failed { .. }) {
+                            generations.retire(&thread_id);
+                        }
+                        if let Some(tx) = &events {
+                            send_and_wake(tx, UiEvent::ThreadPhaseChanged(update), &wake).await;
+                        }
                         continue;
                     }
                     if let Some(tx) = &events {
-                        forward_agent_response(tx, response, &wake).await
+                        // ThreadContext has no thread ID of its own. Keep the
+                        // accepted Wire route and discard unrelated context.
+                        if matches!(response, AgentResponse::PermissionsCleared) {
+                            send_and_wake(tx, UiEvent::PermissionsCleared { thread_id }, &wake)
+                                .await;
+                        } else if let AgentResponse::ThreadContext(context) = response {
+                            if self.kind() == ActiveBackendKind::LocalDaemon {
+                                send_and_wake(
+                                    tx,
+                                    UiEvent::McpServers {
+                                        thread_id,
+                                        servers: context.mcp,
+                                    },
+                                    &wake,
+                                )
+                                .await;
+                            }
+                        } else {
+                            forward_agent_response(tx, response, &wake).await
+                        }
                     }
                 }
                 Wire::Pick { request_id, .. } if subscribing == Some(request_id) => {
                     subscribing = None;
-                    notify("Select an explicit thread".into()).await;
+                    if let Some(tx) = &events {
+                        tx.subscription_failed(
+                            opening_draft.take(),
+                            "Select an explicit thread".into(),
+                            &wake,
+                        )
+                        .await;
+                    }
                 }
                 _ => {}
             }
@@ -324,10 +382,12 @@ impl Socket {
                 .clone()
                 .unwrap_or_else(|| "connection closed".into())));
         }
-        if let Some(tx) = &events {
-            send_and_wake(tx, UiEvent::Disconnected, &wake).await
-        }
+        // The bridge owns explicit disconnects and transport switches. A
+        // retiring pump must not reset the connection that is replacing it.
         if let Some(err) = reason {
+            if let Some(tx) = &events {
+                send_and_wake(tx, UiEvent::Disconnected, &wake).await
+            }
             notify(format!("Wire link closed: {err}")).await
         }
         if let Self::Ws(ws) = &mut self {
@@ -343,6 +403,136 @@ impl Socket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_prefers_the_actual_socket_even_when_tcp_is_advertised() {
+        let tmp = tempfile::tempdir().unwrap();
+        let endpoint = nuo_host::ipc::LocalEndpoint::UnixSocket(tmp.path().join("server.sock"));
+        let _listener = nuo_host::ipc::LocalListener::bind(&endpoint).unwrap();
+        let info = discovery::Discovery {
+            protocol: nuo_protocol::PROTOCOL_VERSION,
+            local_endpoint: Some(endpoint.clone()),
+            port: 9800,
+            token: Some("test-token".into()),
+            ..Default::default()
+        };
+        let (label, socket) = Socket::dial_local(info).await.unwrap();
+        assert_eq!(socket.kind(), ActiveBackendKind::LocalDaemon);
+        assert_eq!(label, endpoint.to_string());
+    }
+
+    #[tokio::test]
+    async fn mcp_requests_use_typed_native_ipc_only() {
+        let mut manager = BackendManager::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        manager.req_tx = Some(tx);
+        for kind in [ActiveBackendKind::Remote, ActiveBackendKind::Local] {
+            manager.active_kind = Some(kind);
+            assert!(manager.mcp_servers("id".into(), None).is_err());
+            assert!(
+                manager
+                    .mcp_servers("id".into(), Some("tessera".into()))
+                    .is_err()
+            );
+            assert!(rx.try_recv().is_err());
+        }
+        manager.active_kind = Some(ActiveBackendKind::LocalDaemon);
+        manager.mcp_servers("id".into(), None).unwrap();
+        manager
+            .mcp_servers("id".into(), Some("tessera".into()))
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Command::Request {
+            thread_id: Some(id),
+            request: AgentRequest::QueryThreadContext,
+        }) if id == "id"));
+        assert!(matches!(rx.try_recv(), Ok(Command::Request {
+            thread_id: Some(id),
+            request: AgentRequest::ReconnectMcpServer { name },
+        }) if id == "id" && name == "tessera"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn only_the_matching_subscription_failure_consumes_a_creation_id() {
+        let (io, peer) = tokio::io::duplex(16384);
+        let mut peer = Framed::new(peer, NativeWireCodec);
+        let socket = Socket::Native(Framed::new(Box::new(io), NativeWireCodec));
+        let hello = ServerHelloInfo {
+            server_id: "mock".into(),
+            protocol: nuo_protocol::PROTOCOL_VERSION,
+            version: "mock".into(),
+            started_at: 0,
+            phase: nuo_protocol::ServerPhase::Ready,
+            persistence_health: None,
+            monitor: None,
+        };
+        let (tx, rx) = mpsc::channel(4);
+        let (ui, mut events) = bridge::UiSender::channel(8);
+        let task = tokio::spawn(socket.pump(rx, hello, Some(ui), Arc::new(|| {})));
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        for draft_id in [Some(first), Some(second), None] {
+            tx.send(Command::Subscribe {
+                target: ThreadTarget::New { options: None },
+                project: None,
+                draft_id,
+            })
+            .await
+            .unwrap();
+            let Some(Ok(WireFrame::Wire(Wire::Subscribe { request_id, .. }))) =
+                timeout(Duration::from_secs(2), peer.next()).await.unwrap()
+            else {
+                panic!("expected a subscription");
+            };
+            if draft_id == Some(first) {
+                peer.send(Wire::Error {
+                    request_id: Some(request_id + 99),
+                    code: None,
+                    message: "unrelated".into(),
+                })
+                .await
+                .unwrap();
+            }
+            let reply = if draft_id == Some(second) {
+                Wire::Pick {
+                    request_id,
+                    threads: Vec::new(),
+                }
+            } else {
+                Wire::Error {
+                    request_id: Some(request_id),
+                    code: Some("project".into()),
+                    message: "not found".into(),
+                }
+            };
+            peer.send(reply).await.unwrap();
+        }
+        drop(tx);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(UiEvent::BackendError(error)) if error == "unrelated"
+        ));
+        for (id, message) in [
+            (first, "project: not found"),
+            (second, "Select an explicit thread"),
+        ] {
+            assert!(matches!(
+                events.recv().await,
+                Some(UiEvent::ThreadCreationFailed { draft_id, error })
+                    if draft_id == id && error == message
+            ));
+        }
+        assert!(matches!(
+            events.recv().await,
+            Some(UiEvent::BackendError(error)) if error == "project: not found"
+        ));
+        assert!(events.recv().await.is_none());
+    }
 
     #[tokio::test]
     async fn disconnect_fails_pending_control_and_drops_stale_subscription() {
@@ -383,11 +573,19 @@ mod tests {
             peer.next().await,
             Some(Ok(WireFrame::Wire(Wire::Control { .. })))
         ));
-        for id in ["a", "b"] {
-            tx.send(Command::Subscribe {
-                target: ThreadTarget::Attach {
-                    id: Some(id.into()),
+        let draft = uuid::Uuid::new_v4();
+        for (target, draft_id) in [
+            (
+                ThreadTarget::Attach {
+                    id: Some("a".into()),
                 },
+                None,
+            ),
+            (ThreadTarget::New { options: None }, Some(draft)),
+        ] {
+            tx.send(Command::Subscribe {
+                draft_id,
+                target,
                 project: None,
             })
             .await
@@ -429,17 +627,42 @@ mod tests {
         })
         .await
         .unwrap();
+        for (thread_id, generation) in [("a", 2), ("b", 2), ("b", 3)] {
+            peer.send(Wire::Response {
+                thread_id: thread_id.into(),
+                generation,
+                response: AgentResponse::ThreadContext(Default::default()),
+            })
+            .await
+            .unwrap();
+        }
+        for (id, generation) in [("a", 3), ("b", 2), ("b", 3)] {
+            peer.send(Wire::Response {
+                thread_id: "b".into(),
+                generation,
+                response: AgentResponse::ThreadPhase(nuo_protocol::ThreadPhaseUpdate {
+                    thread_id: id.into(),
+                    phase: nuo_protocol::ThreadPhase::Ready,
+                }),
+            })
+            .await
+            .unwrap();
+        }
         drop(peer);
         timeout(Duration::from_secs(2), task)
             .await
             .unwrap()
             .unwrap();
         assert!(reply_rx.await.unwrap().is_err());
-        for id in ["a", "b"] {
+        for (id, expected) in [("a", None), ("b", Some(draft))] {
             assert!(
-                matches!(events.recv().await,Some(UiEvent::ThreadSubscribed {thread_id}) if thread_id==id)
+                matches!(events.recv().await,Some(UiEvent::ThreadSubscribed {thread_id, draft_id}) if thread_id==id && draft_id==expected)
             );
         }
+        assert!(matches!(events.recv().await,
+            Some(UiEvent::McpServers { thread_id, servers }) if thread_id == "b" && servers.is_empty()));
+        assert!(matches!(events.recv().await,
+            Some(UiEvent::ThreadPhaseChanged(update)) if update.thread_id == "b" && update.phase == nuo_protocol::ThreadPhase::Ready));
         assert!(matches!(events.recv().await, Some(UiEvent::Disconnected)));
         assert!(matches!(
             events.recv().await,
@@ -488,10 +711,39 @@ mod tests {
         let url = std::env::var("DAEMON_URL").unwrap();
         let token = Some(std::env::var("DAEMON_TOKEN").unwrap());
         assert!(std::env::var_os("NUO_HOME").is_some());
-        manager
+        let ipc = manager
             .connect(StartupMode::LocalDaemon, None, wake.clone())
             .await
             .unwrap();
+        let mut info = discovery::discover().await.unwrap();
+        assert_eq!(ipc.kind, ActiveBackendKind::LocalDaemon);
+        assert_eq!(
+            ipc.endpoint,
+            info.local_endpoint.take().unwrap().to_string()
+        );
+
+        // Exercise the authenticated fallback using an in-memory copy of the
+        // discovery record without the socket. Keep the real fixture intact.
+        let expected_loopback = format!("ws://127.0.0.1:{}", info.port);
+        let (fallback_label, mut fallback) = Socket::dial_local(info).await.unwrap();
+        fallback.handshake().await.unwrap();
+        assert_eq!(fallback.kind(), ActiveBackendKind::Remote);
+        assert_eq!(fallback_label, expected_loopback);
+        drop(fallback);
+        let data = || ControlRequest::ManageKnowledge {
+            request: Box::new(nuo_protocol::knowledge::Request::Artifact(
+                nuo_protocol::knowledge::ArtifactRequest::List {},
+            )),
+        };
+        let objects: Vec<nuo_protocol::knowledge::artifact::ArtifactRef> =
+            manager.extension_reply(data()).await.unwrap();
+        assert!(objects.is_empty());
+        assert_eq!(
+            super::super::data::run(StartupMode::LocalDaemon, &["artifacts".into()])
+                .await
+                .unwrap(),
+            "[]"
+        );
         let inventory = manager.query_plugin_inventory().await.unwrap();
         use nuo_protocol::plugin::bundle::{Binding, UiView};
         let local: Vec<Binding> = manager
@@ -558,10 +810,18 @@ mod tests {
                 .unwrap();
             assert!(view.fallback.contains(id));
         }
-        manager
+        let remote = manager
             .connect(StartupMode::Remote { url, token }, None, wake)
             .await
             .unwrap();
+        assert_eq!(remote.kind, ActiveBackendKind::Remote);
+        assert!(
+            manager
+                .send_control(data())
+                .await
+                .unwrap_err()
+                .contains("owner_ipc_required")
+        );
         manager.list_threads().await.unwrap();
         assert!(
             manager
@@ -645,12 +905,17 @@ mod tests {
         manager.disconnect().await;
     }
 
-    #[test]
-    fn connecting_label_never_renders_credentials() {
+    #[tokio::test]
+    async fn connecting_label_never_renders_credentials() {
         let mode = StartupMode::Remote {
             url: "ws://user:secret@host".into(),
             token: Some("bearer-secret".into()),
         };
         assert!(!format!("{mode:?}").contains("secret"));
+        let error = BackendManager::new()
+            .connect(mode, None, Arc::new(|| {}))
+            .await
+            .unwrap_err();
+        assert!(!error.contains("secret"));
     }
 }

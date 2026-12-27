@@ -45,6 +45,13 @@ jobs:
           persist-credentials: false
           path: runnuo/nuo-server
 
+      - uses: actions/checkout@v4
+        with:
+          repository: runnuo/nuo-cli
+          ref: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || 'refs/heads/main' }}
+          persist-credentials: false
+          path: runnuo/nuo-cli
+
       - name: Install native optics build dependencies
         run: |
           sudo apt-get update
@@ -77,6 +84,24 @@ jobs:
       - run: cargo nextest run --locked --workspace --profile unit
       - run: cargo nextest run --locked --workspace --profile integration
       - run: cargo nextest run --locked --workspace --profile e2e
+      - name: Install the WASM target for the shared SDK toolchain
+        working-directory: runnuo/nuo-lib
+        run: rustup target add wasm32-unknown-unknown
+      - name: Check the installed draft workflow on both clients
+        id: conformance
+        working-directory: runnuo/nuo-lib
+        run: >-
+          python3 -B -m conformance --suite contracts --suite protocol
+          --suite cli --suite desktop --suite installed
+          --require review=L3 --require declarative-view=L3
+          --require answer-review=L3 --require application-ui=L1
+          --output target/client-conformance
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.conformance.outcome != 'skipped' }}
+        with:
+          name: nuo-desktop-conformance
+          path: runnuo/nuo-lib/target/client-conformance/
+          if-no-files-found: error
 
       - name: build binary
         run: |

@@ -1,5 +1,5 @@
 //! Persistent desktop configuration (saved remote server profiles, appearance,
-//! layout, pinned threads, and open tabs).
+//! layout, pinned threads, folders, and open tabs).
 
 use std::path::PathBuf;
 
@@ -23,10 +23,20 @@ pub struct RemoteProfile {
     pub token: Option<String>,
 }
 
+/// Local sidebar organization. Thread IDs keep their original workspace bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub threads: Vec<String>,
+}
+
 /// Persisted `desktop.json` configuration stored under `nuo-desktop`'s XDG config dir.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
+    pub managed: bool,
     #[serde(default)]
     pub profiles: Vec<RemoteProfile>,
     #[serde(default)]
@@ -47,6 +57,8 @@ pub struct DesktopConfig {
     pub inspector_width: f32,
     #[serde(default)]
     pub pinned_threads: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_folders: Vec<ThreadFolder>,
     #[serde(default)]
     pub open_tabs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,6 +72,7 @@ pub struct DesktopConfig {
 impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
+            managed: false,
             profiles: Vec::new(),
             theme_mode: ThemeMode::System,
             accent: AccentChoice::Blue,
@@ -70,6 +83,7 @@ impl Default for DesktopConfig {
             inspector_open: false,
             inspector_width: default_inspector_width(),
             pinned_threads: Vec::new(),
+            thread_folders: Vec::new(),
             open_tabs: Vec::new(),
             active_thread: None,
             default_role: None,
@@ -97,9 +111,9 @@ impl DesktopConfig {
             .map_err(|err| format!("failed to save {}: {err}", path.display()))
     }
 
-    /// Clamp persisted layout values into their supported ranges so a hand-edited
-    /// config file cannot produce unusable geometry.
+    /// Normalize folder membership and clamp layout values from hand-edited files.
     pub fn sanitized(mut self) -> Self {
+        crate::state::folders::sanitize(&mut self.thread_folders);
         self.sidebar_width = self.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         self.inspector_width = self.inspector_width.clamp(INSPECTOR_MIN, INSPECTOR_MAX);
         self.text_scale = if self.text_scale.is_finite() {
@@ -130,6 +144,11 @@ mod tests {
             accent: AccentChoice::Emerald,
             sidebar_width: 300.0,
             pinned_threads: vec!["t-1".to_string()],
+            thread_folders: vec![ThreadFolder {
+                id: "work".into(),
+                name: "Work".into(),
+                threads: vec!["t-2".into(), "t-3".into()],
+            }],
             open_tabs: vec!["t-1".to_string()],
             active_thread: Some("t-1".to_string()),
             ..DesktopConfig::default()
@@ -137,6 +156,32 @@ mod tests {
         cfg.save().expect("save succeeds");
         let loaded = DesktopConfig::load();
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn older_desktop_config_starts_without_folders() {
+        let cfg: DesktopConfig = serde_json::from_str(r#"{"pinned_threads":["t-1"]}"#).unwrap();
+        assert_eq!(cfg.pinned_threads, ["t-1"]);
+        assert!(cfg.thread_folders.is_empty());
+    }
+
+    #[test]
+    fn folder_restore_keeps_the_first_membership_even_before_threads_load() {
+        let cfg = serde_json::from_str::<DesktopConfig>(
+            r#"{"thread_folders":[
+                {"id":"a","name":" Work ","threads":["one","one"]},
+                {"id":"b","name":"Notes","threads":["one","two",""]},
+                {"id":"a","name":"Duplicate ID"},
+                {"id":"c","name":"work"},
+                {"id":"d","name":" "}
+            ]}"#,
+        )
+        .unwrap()
+        .sanitized();
+        assert_eq!(cfg.thread_folders.len(), 2);
+        assert_eq!(cfg.thread_folders[0].name, "Work");
+        assert_eq!(cfg.thread_folders[0].threads, ["one"]);
+        assert_eq!(cfg.thread_folders[1].threads, ["two"]);
     }
 
     #[test]

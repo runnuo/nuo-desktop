@@ -1,11 +1,12 @@
 //! Zero-polling, wake-coalesced Tokio <-> `optics` main-thread bridge using
-//! `optics_window::post_to_main_thread`.
+//! `optics_app::Application::post`.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use tokio::runtime::Runtime;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
+use tokio::task::{JoinError, JoinHandle};
 
 use crate::backend::{BackendManager, WakeFn, send_and_wake as emit};
 use crate::state::{BackendCmd, PluginSummary, UiEvent};
@@ -31,6 +32,19 @@ impl UiSender {
             wake();
         }
     }
+
+    pub(super) async fn subscription_failed(
+        &self,
+        draft_id: Option<uuid::Uuid>,
+        error: String,
+        wake: &WakeFn,
+    ) {
+        let event = match draft_id {
+            Some(draft_id) => UiEvent::ThreadCreationFailed { draft_id, error },
+            None => UiEvent::BackendError(error),
+        };
+        self.send(event, wake).await;
+    }
 }
 
 /// Main-thread handle to the background Tokio backend worker.
@@ -38,8 +52,8 @@ pub struct BackendBridge {
     cmd_tx: mpsc::UnboundedSender<BackendCmd>,
     event_rx: mpsc::Receiver<UiEvent>,
     wake_pending: Arc<AtomicBool>,
-    shutdown_ack: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
-    _runtime: Runtime,
+    worker: JoinHandle<()>,
+    runtime: Runtime,
 }
 
 impl BackendBridge {
@@ -53,26 +67,113 @@ impl BackendBridge {
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCmd>();
         let (event_tx, event_rx) = UiSender::channel(1024);
-        let (done_tx, done_rx) = oneshot::channel::<()>();
         let wake_pending = Arc::new(AtomicBool::new(false));
         let wake_flag = Arc::clone(&wake_pending);
         let on_wake: WakeFn = Arc::new(move || {
             // Coalesce bursts (e.g., 200 tokens/sec) to at most one in-flight
             // main-thread wakeup closure at a time.
-            if !wake_flag.swap(true, Ordering::AcqRel) {
-                let _ = optics_window::post_to_main_thread(|| {});
+            if !wake_flag.swap(true, Ordering::AcqRel) && !optics_app::Application::post(|| {}) {
+                // The backend can emit before the native event loop starts.
+                wake_flag.store(false, Ordering::Release);
             }
         });
 
-        runtime.spawn(async move {
+        let worker = runtime.spawn(async move {
+            use crate::state::discover::{Operation, Reply};
             let mut manager = BackendManager::new();
+            let mut browsing = tokio::task::JoinSet::new();
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
+                    BackendCmd::Discover(request)
+                        if let Operation::Browse { refresh } = request.op =>
+                    {
+                        // Only the most recent visit can consume a catalog reply.
+                        browsing.shutdown().await;
+                        let id = request.id;
+                        let result = manager.browse_catalog(refresh);
+                        let tx = event_tx.clone();
+                        let wake = on_wake.clone();
+                        browsing.spawn(async move {
+                            let reply = Reply {
+                                id,
+                                result: result.await,
+                            };
+                            let catalog = match &reply.result {
+                                Ok(crate::state::discover::Outcome::Browse(c, _)) => {
+                                    Some(c.clone())
+                                }
+                                _ => None,
+                            };
+                            tx.send(UiEvent::Discover(Box::new(reply)), &wake).await;
+                            // Image delivery must never gate browsing or installation.
+                            if let Some(catalog) = catalog
+                                && let Some(art) = catalog.artwork().await
+                            {
+                                tx.send(UiEvent::ListingArtwork(Arc::new(art)), &wake).await;
+                            }
+                        });
+                    }
+                    BackendCmd::SignIn { id, entry, target } => {
+                        if let Err(error) = manager
+                            .begin_login(id, *entry, target, event_tx.clone(), on_wake.clone())
+                            .await
+                        {
+                            emit(
+                                &event_tx,
+                                UiEvent::Discover(Box::new(crate::state::discover::Reply {
+                                    id,
+                                    result: Err(error),
+                                })),
+                                &on_wake,
+                            )
+                            .await;
+                        }
+                    }
+                    BackendCmd::CancelSignIn(id) => manager.cancel_login(Some(id)).await,
+                    BackendCmd::CopyLogin(value) => {
+                        let event = if nuo_host::clipboard::PlatformClipboard::copy_text(
+                            &value.into_inner(),
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            UiEvent::ClipboardCopied("Copied to clipboard".into())
+                        } else {
+                            UiEvent::BackendError("Could not copy the sign-in details.".into())
+                        };
+                        emit(&event_tx, event, &on_wake).await;
+                    }
+                    BackendCmd::Discover(request) => {
+                        if matches!(request.op, Operation::Connections) {
+                            browsing.shutdown().await;
+                            let id = request.id;
+                            let tx = event_tx.clone();
+                            let wake = on_wake.clone();
+                            browsing.spawn(async move {
+                                if let Some(art) = crate::backend::catalog::artwork::cached().await
+                                {
+                                    tx.send(UiEvent::ConnectionArtwork(id, Arc::new(art)), &wake)
+                                        .await;
+                                }
+                            });
+                        }
+                        // Let approved installations finish on the host when the window closes.
+                        let installing = matches!(request.op, Operation::Install(_));
+                        tokio::select! {
+                            biased;
+                            _ = event_tx.tx.closed(), if !installing => {
+                                manager.disconnect().await;
+                                break;
+                            }
+                            _ = manager.discover(*request, &event_tx, &on_wake) => {}
+                        }
+                    }
                     BackendCmd::Connect(mode) => {
+                        browsing.shutdown().await;
                         emit(
                             &event_tx,
                             UiEvent::Connecting {
-                                label: format!("Connecting ({mode:?})"),
+                                label: mode.progress().into(),
                             },
                             &on_wake,
                         )
@@ -90,10 +191,36 @@ impl BackendBridge {
                                     },
                                     &on_wake,
                                 )
-                                .await
+                                .await;
+                                if let Some(local) = &manager.local {
+                                    local.refresh_provider_picker().await;
+                                } else if manager.companion.is_some() {
+                                    use crate::state::discover::Outcome;
+                                    if let Ok(Outcome::Default(route)) = manager
+                                        .discover_op(Operation::Default, &event_tx, &on_wake)
+                                        .await
+                                    {
+                                        emit(&event_tx, UiEvent::PluginDefault(route), &on_wake)
+                                            .await;
+                                    }
+                                }
                             }
                             Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake).await,
                         }
+                    }
+                    BackendCmd::ConfigureLocalProvider {
+                        provider,
+                        model,
+                        api_key,
+                    } => {
+                        let event = match manager
+                            .configure_local_provider(&provider, &model, api_key)
+                            .await
+                        {
+                            Ok(()) => UiEvent::LocalProviderConfigured,
+                            Err(err) => UiEvent::BackendError(err),
+                        };
+                        emit(&event_tx, event, &on_wake).await;
                     }
                     BackendCmd::ManageWorkflow(request) => {
                         let event = if manager.active_kind
@@ -152,6 +279,13 @@ impl BackendBridge {
                             Err(err) => UiEvent::BackendError(err),
                         };
                         emit(&event_tx, event, &on_wake).await;
+                    }
+                    BackendCmd::UpdateDesktopPlugins(change) => {
+                        let result = tokio::task::spawn_blocking(move || change.apply())
+                            .await
+                            .map_err(|err| err.to_string())
+                            .and_then(|result| result.map(Box::new).map_err(|err| err.to_string()));
+                        emit(&event_tx, UiEvent::DesktopPluginsUpdated(result), &on_wake).await;
                     }
                     BackendCmd::RefreshPlugins
                         if manager.active_kind == Some(crate::state::ActiveBackendKind::Remote) =>
@@ -304,9 +438,13 @@ impl BackendBridge {
                         }
                         Err(err) => emit(&event_tx, UiEvent::BackendError(err), &on_wake).await,
                     },
-                    BackendCmd::CreateThread { project, role } => {
-                        if let Err(err) = manager.create_thread(project, role).await {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
+                    BackendCmd::CreateThread {
+                        project,
+                        role,
+                        draft_id,
+                    } => {
+                        if let Err(err) = manager.create_thread(project, role, draft_id).await {
+                            event_tx.subscription_failed(draft_id, err, &on_wake).await;
                         }
                     }
                     BackendCmd::SelectThread(thread_id) => {
@@ -383,6 +521,14 @@ impl BackendBridge {
                     }
                     BackendCmd::SlashCommand { thread_id, text } => {
                         if let Err(err) = manager.slash_command(thread_id, text) {
+                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
+                        }
+                    }
+                    BackendCmd::McpServers {
+                        thread_id,
+                        reconnect,
+                    } => {
+                        if let Err(err) = manager.mcp_servers(thread_id, reconnect) {
                             emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
@@ -483,6 +629,7 @@ impl BackendBridge {
                         }
                     }
                     BackendCmd::Disconnect => {
+                        browsing.shutdown().await;
                         manager.disconnect().await;
                         emit(&event_tx, UiEvent::Disconnected, &on_wake).await;
                     }
@@ -492,15 +639,14 @@ impl BackendBridge {
                     }
                 }
             }
-            let _ = done_tx.send(());
         });
 
         Ok(Self {
             cmd_tx,
             event_rx,
             wake_pending,
-            shutdown_ack: Arc::new(Mutex::new(Some(done_rx))),
-            _runtime: runtime,
+            worker,
+            runtime,
         })
     }
 
@@ -520,35 +666,12 @@ impl BackendBridge {
         out
     }
 
-    /// Build a lightweight shutdown handle that can be moved into
-    /// `optics_app::AppBuilder::on_stop`.
-    pub fn shutdown_handle(&self) -> ShutdownHandle {
-        ShutdownHandle {
-            cmd_tx: self.cmd_tx.clone(),
-            shutdown_ack: Arc::clone(&self.shutdown_ack),
-        }
-    }
-}
-
-/// Cloneable shutdown trigger invoked from `optics_app::AppBuilder::on_stop`.
-pub struct ShutdownHandle {
-    cmd_tx: mpsc::UnboundedSender<BackendCmd>,
-    shutdown_ack: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
-}
-
-impl ShutdownHandle {
-    /// Request graceful drain of any embedded runtime and wait synchronously
-    /// for completion (bounded by the embedded runtime's grace window).
-    pub fn shutdown_blocking(&self) {
-        let _ = self.cmd_tx.send(BackendCmd::Shutdown);
-        let rx = self
-            .shutdown_ack
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take());
-        if let Some(rx) = rx {
-            let _ = rx.blocking_recv();
-        }
+    /// Called once by Optics on_stop. Nothing drains events after the last
+    /// frame, so release blocked producers before waiting for the worker.
+    pub fn shutdown_blocking(&mut self) -> Result<(), JoinError> {
+        self.event_rx.close();
+        self.send(BackendCmd::Shutdown);
+        self.runtime.block_on(&mut self.worker)
     }
 }
 
@@ -556,6 +679,36 @@ impl ShutdownHandle {
 mod tests {
     use super::*;
     use crate::state::UiEvent;
+
+    #[test]
+    fn shutdown_wakes_a_worker_parked_on_a_full_event_queue() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (events, event_rx) = UiSender::channel(1);
+        events.tx.try_send(UiEvent::Disconnected).unwrap();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let worker = runtime.spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let wake: WakeFn = Arc::new(|| {});
+                events.send(UiEvent::Disconnected, &wake).await;
+                assert!(matches!(cmd_rx.recv().await, Some(BackendCmd::Shutdown)));
+            })
+            .await
+            .expect("shutdown must release a blocked UI send");
+        });
+        runtime.block_on(tokio::task::yield_now());
+        assert!(!worker.is_finished());
+        let mut bridge = BackendBridge {
+            cmd_tx,
+            event_rx,
+            wake_pending: Arc::new(AtomicBool::new(false)),
+            worker,
+            runtime,
+        };
+        bridge.shutdown_blocking().unwrap();
+    }
 
     /// `[INV-FLOW-01]`/`[INV-FLOW-02]`: a full queue parks the producer instead
     /// of dropping the frame or declaring a fault, and draining resumes it with

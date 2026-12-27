@@ -5,11 +5,12 @@
 //! translated [`GlobalShortcut`] is queued back to the main thread and applied
 //! as a regular [`crate::state::UserAction`].
 
-use optics_window::sys as wsys;
+use optics_app::{ui::key, window::event::KeyPress};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlobalShortcut {
     OpenPalette,
+    OpenExtensions,
     NewThread,
     OpenSettings,
     ToggleSidebar,
@@ -23,48 +24,31 @@ pub enum GlobalShortcut {
     SelectTab(usize),
 }
 
-/// Inspect one raw event; returns `Some(shortcut)` when the event was claimed.
-pub fn classify(ev: &wsys::optics_window_event) -> Option<GlobalShortcut> {
-    let kp = optics_window::event::key_press(ev)?;
-    if kp.repeat || !kp.primary() {
+/// Only claim primary chords on the initial key-down edge.
+pub fn classify(press: KeyPress) -> Option<GlobalShortcut> {
+    if press.repeat || !press.primary() {
         return None;
     }
-    if kp.alt {
-        if !kp.shift && kp.key == 'b' as i32 {
-            return Some(GlobalShortcut::ToggleInspector);
-        }
-        return None;
+    if press.key == key::TAB && !press.alt {
+        return Some(if press.shift {
+            GlobalShortcut::PrevTab
+        } else {
+            GlobalShortcut::NextTab
+        });
     }
-    if kp.shift {
-        if kp.key == 't' as i32 {
-            return Some(GlobalShortcut::ReopenClosedTab);
-        }
-        if kp.key == 'b' as i32 {
-            return Some(GlobalShortcut::ToggleInspector);
-        }
-        if kp.key == wsys::OPTICS_WINDOW_KEY_TAB as i32 {
-            return Some(GlobalShortcut::PrevTab);
-        }
-        return None;
-    }
-    match kp.key {
-        key if key == 'k' as i32 => Some(GlobalShortcut::OpenPalette),
-        key if key == 'n' as i32 => Some(GlobalShortcut::NewThread),
-        key if key == ',' as i32 => Some(GlobalShortcut::OpenSettings),
-        key if key == 'b' as i32 => Some(GlobalShortcut::ToggleSidebar),
-        key if key == 'm' as i32 => Some(GlobalShortcut::OpenModelPicker),
-        key if key == 'f' as i32 => Some(GlobalShortcut::ToggleFind),
-        key if key == 'w' as i32 => Some(GlobalShortcut::CloseTab),
-        key if key == wsys::OPTICS_WINDOW_KEY_TAB as i32 => Some(GlobalShortcut::NextTab),
-        key if key == '1' as i32 => Some(GlobalShortcut::SelectTab(0)),
-        key if key == '2' as i32 => Some(GlobalShortcut::SelectTab(1)),
-        key if key == '3' as i32 => Some(GlobalShortcut::SelectTab(2)),
-        key if key == '4' as i32 => Some(GlobalShortcut::SelectTab(3)),
-        key if key == '5' as i32 => Some(GlobalShortcut::SelectTab(4)),
-        key if key == '6' as i32 => Some(GlobalShortcut::SelectTab(5)),
-        key if key == '7' as i32 => Some(GlobalShortcut::SelectTab(6)),
-        key if key == '8' as i32 => Some(GlobalShortcut::SelectTab(7)),
-        key if key == '9' as i32 => Some(GlobalShortcut::SelectTab(8)),
+    let key = char::from_u32(press.key as u32)?;
+    match (press.alt, press.shift, key) {
+        (true, false, 'b') | (false, true, 'b') => Some(GlobalShortcut::ToggleInspector),
+        (false, true, 'x' | 'X') => Some(GlobalShortcut::OpenExtensions),
+        (false, true, 't') => Some(GlobalShortcut::ReopenClosedTab),
+        (false, false, 'k') => Some(GlobalShortcut::OpenPalette),
+        (false, false, 'n') => Some(GlobalShortcut::NewThread),
+        (false, false, ',') => Some(GlobalShortcut::OpenSettings),
+        (false, false, 'b') => Some(GlobalShortcut::ToggleSidebar),
+        (false, false, 'm') => Some(GlobalShortcut::OpenModelPicker),
+        (false, false, 'f') => Some(GlobalShortcut::ToggleFind),
+        (false, false, 'w') => Some(GlobalShortcut::CloseTab),
+        (false, false, '1'..='9') => Some(GlobalShortcut::SelectTab(key as usize - '1' as usize)),
         _ => None,
     }
 }
@@ -73,50 +57,79 @@ pub fn classify(ev: &wsys::optics_window_event) -> Option<GlobalShortcut> {
 mod tests {
     use super::*;
 
-    fn key_event(key: i32, mods: u32) -> wsys::optics_window_event {
-        wsys::optics_window_event {
-            type_: wsys::optics_window_event_type::OPTICS_WINDOW_EVENT_KEY,
-            flags: 0,
-            sequence: 1,
-            __bindgen_anon_1: wsys::optics_window_event__bindgen_ty_1 {
-                keyboard: wsys::optics_window_event_keyboard {
-                    key,
-                    pressed: true,
-                    repeat: false,
-                    mods,
-                },
-            },
+    fn ctrl(key: i32) -> KeyPress {
+        KeyPress {
+            key,
+            repeat: false,
+            shift: false,
+            ctrl: true,
+            alt: false,
+            super_key: false,
         }
     }
 
     #[test]
     fn primary_chords_map_to_global_shortcuts() {
         assert_eq!(
-            classify(&key_event('k' as i32, wsys::OPTICS_WINDOW_MOD_CTRL)),
+            classify(ctrl('k' as i32)),
             Some(GlobalShortcut::OpenPalette)
         );
         assert_eq!(
-            classify(&key_event('m' as i32, wsys::OPTICS_WINDOW_MOD_SUPER)),
+            classify(KeyPress {
+                ctrl: false,
+                super_key: true,
+                ..ctrl('m' as i32)
+            }),
             Some(GlobalShortcut::OpenModelPicker)
         );
+        assert_eq!(classify(ctrl(key::TAB)), Some(GlobalShortcut::NextTab));
         assert_eq!(
-            classify(&key_event(
-                wsys::OPTICS_WINDOW_KEY_TAB as i32,
-                wsys::OPTICS_WINDOW_MOD_CTRL | wsys::OPTICS_WINDOW_MOD_SHIFT
-            )),
+            classify(KeyPress {
+                shift: true,
+                ..ctrl(key::TAB)
+            }),
             Some(GlobalShortcut::PrevTab)
         );
-        assert_eq!(
-            classify(&key_event('3' as i32, wsys::OPTICS_WINDOW_MOD_CTRL)),
-            Some(GlobalShortcut::SelectTab(2))
-        );
+        for n in 1..=9 {
+            assert_eq!(
+                classify(ctrl('0' as i32 + n)),
+                Some(GlobalShortcut::SelectTab(n as usize - 1))
+            );
+        }
     }
 
     #[test]
-    fn plain_keys_and_non_key_events_are_not_claimed() {
-        assert_eq!(classify(&key_event('k' as i32, 0)), None);
-        let mut ev = key_event('k' as i32, wsys::OPTICS_WINDOW_MOD_CTRL);
-        ev.type_ = wsys::optics_window_event_type::OPTICS_WINDOW_EVENT_CLOSE;
-        assert_eq!(classify(&ev), None);
+    fn extension_shortcut_leaves_cut_and_repeated_keys_alone() {
+        for key in ['x', 'X'] {
+            let press = KeyPress {
+                shift: true,
+                ..ctrl(key as i32)
+            };
+            assert_eq!(classify(press), Some(GlobalShortcut::OpenExtensions));
+            assert_eq!(
+                classify(KeyPress {
+                    repeat: true,
+                    ..press
+                }),
+                None
+            );
+            assert_eq!(classify(KeyPress { alt: true, ..press }), None);
+            assert_eq!(
+                classify(KeyPress {
+                    shift: false,
+                    ..press
+                }),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_input_repeats_and_unbound_chords_are_not_claimed() {
+        let k = ctrl('k' as i32);
+        assert_eq!(classify(KeyPress { ctrl: false, ..k }), None);
+        assert_eq!(classify(KeyPress { repeat: true, ..k }), None);
+        assert_eq!(classify(KeyPress { alt: true, ..k }), None);
+        assert_eq!(classify(ctrl('0' as i32)), None);
     }
 }

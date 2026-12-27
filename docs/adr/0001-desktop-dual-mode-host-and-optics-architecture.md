@@ -30,14 +30,14 @@ negative_knowledge: true
    - `Embedded`: always start `EmbeddedRuntime`. An optional startup-only `--sandbox-dir <path>` overrides `NUO_HOME` before `nuo_host::paths::DEFAULT` (`OnceLock`) initializes, isolating the embedded runtime without touching global `server.lock` or `server.json`.
    - `Remote`: connect directly to a `ws://` or `wss://` endpoint with optional Bearer token.
 3. **Zero-polling Tokio <-> `optics` bridge**:
-   `optics_app::Application` owns the main thread; Tokio runs on a background multi-thread runtime. Background tasks send `UiEvent` values through an `mpsc` channel and immediately wake the main loop via `optics_window::post_to_main_thread`.
+   `optics_app::Application` owns the main thread. Background Tokio tasks send `UiEvent` values through a bounded `mpsc` channel. `Application::post` wakes the main loop once per burst.
 4. **Pure state machine + headless UI testing (`[INV-DESK-03]`)**:
-   `AppState` and `reducer::reduce` are IO-free; `ui::build` operates on `&mut optics_ui::Frame` so CI verifies UI layout and interactions through `optics_ui::Ui::headless()` without a GPU.
+   The reducer handles actions and events independently of rendering. `ui::build` operates on `&mut optics_app::Frame` so CI can verify layout and interactions with `optics_app::Ui::headless()` and the CPU backend of `optics_app::HeadlessApp`.
 5. **Graceful shutdown via `AppBuilder::on_stop`**:
-   `optics-app` Rust bindings do not yet expose `OPTICS_WINDOW_EVENT_CLOSE` interception (`on_event: None`), so M0/M1 performs deterministic drain and `DiscoveryLease::release()` inside `on_stop` before exit.
+   In the current host, `on_stop` closes the UI event receiver before waiting for the backend worker to drain its commands. This releases producers blocked on a full queue after the last frame. The host then saves the final window state.
 
 ## Discarded Alternatives (Negative Knowledge)
 
 - **Sharing `nuo-cli`'s `nuo-view` crate (rejected)**: `nuo-view` is cell-grid TUI rendering; sharing it with GPU immediate-mode UI (`optics-ui`) would create leaky abstractions. Shared code lives in `nuo-protocol` and `nuo-client`.
-- **250ms idle timer polling for Wire events (rejected)**: `optics_window::post_to_main_thread` already exists as a thread-safe wakeup primitive, giving 0% idle CPU and sub-millisecond responsiveness without polling or modifying `optics`.
+- **Polling Wire events every 250 ms** would keep an idle desktop awake and delay delivery. `Application::post` lets the producer wake the UI as events arrive.
 - **Holding `server.lock` in embedded mode without publishing discovery (rejected)**: Blocks `nuo-cli` from both attaching to the desktop runtime and starting a standalone `nuo-server`, causing a self-inflicted CLI deadlock.

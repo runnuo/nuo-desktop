@@ -1,4 +1,4 @@
-//! Desktop-only, declarative plugin discovery. The startup snapshot outlives
+//! Desktop-only, declarative plugin discovery. The registry outlives
 //! connections and threads. No manifest field is a command, URL or code path.
 
 use std::fs;
@@ -49,7 +49,7 @@ where
     T::deserialize(d).map(Some)
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Renderers {
     #[serde(default, deserialize_with = "slot")]
@@ -58,7 +58,7 @@ struct Renderers {
     diff: Option<Diff>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Behavior {
     #[serde(default, deserialize_with = "slot")]
@@ -79,13 +79,37 @@ struct Manifest {
     behavior: Behavior,
 }
 
+/// Only explicit user choices can reach the local extension installer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DesktopPluginChange {
+    Reload,
+    InstallRenderer(String),
+    InstallDisplay(String),
+}
+
+impl DesktopPluginChange {
+    pub fn apply(self) -> io::Result<DesktopPlugins> {
+        match self {
+            Self::Reload => {}
+            Self::InstallRenderer(path) => nuo_host::extensions::manage(
+                &super::paths::get().config_dir.join("extensions"),
+                EXTENSION_HOST,
+                &["install".into(), path],
+            )?,
+            Self::InstallDisplay(path) => DesktopPlugins::install_display(Path::new(&path))?,
+        }
+        Ok(DesktopPlugins::load())
+    }
+}
+
 /// Slots are populated only by complete, conflict-free manifests.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct DesktopPlugins {
     pub extensions: nuo_host::extensions::Registry,
     renderers: Renderers,
     behavior: Behavior,
     pub active: Vec<String>,
+    pub disabled: Vec<String>,
     pub diagnostics: Vec<String>,
 }
 
@@ -112,7 +136,7 @@ impl DesktopPlugins {
         plugins
     }
 
-    fn load_from(dir: &Path) -> Self {
+    pub(crate) fn load_from(dir: &Path) -> Self {
         let mut registry = Self::default();
         if let Err(err) = registry.discover(dir) {
             registry.diagnostics.push(format!("{dir:?} — {err}"));
@@ -149,7 +173,45 @@ impl DesktopPlugins {
         Ok(())
     }
 
-    fn register(&mut self, path: &Path) -> io::Result<()> {
+    fn install_display(source: &Path) -> io::Result<()> {
+        use std::io::Write;
+        if source.extension().is_none_or(|ext| ext != "json") {
+            return Err(io::Error::other("choose a display plugin named <id>.json"));
+        }
+        let config = super::paths::get().config_dir;
+        if config
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_symlink())
+        {
+            return Err(io::Error::other("expected a local configuration directory"));
+        }
+        let dir = config.join("plugins");
+        // Register the candidate last, even if its filename sorts first.
+        // An install must never displace an existing renderer or behavior.
+        let mut current = Self::default();
+        current.discover(&dir)?;
+        let bytes = current.register(source)?;
+        let name = source
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing plugin filename"))?;
+        let destination = dir.join(name);
+        if !dir.try_exists()? {
+            nuo_host::secure_file::create_private_parent(&destination)?;
+        }
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(io::Error::other("expected a local plugin directory"));
+        }
+        let mut file = nuo_host::secure_file::create_new_private_file(&destination)?;
+        if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&destination);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    // Return the exact validated bytes so installation never reopens the source.
+    fn register(&mut self, path: &Path) -> io::Result<Vec<u8>> {
         let meta = path.symlink_metadata()?;
         if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES as u64 {
             return Err(io::Error::other(
@@ -181,7 +243,8 @@ impl DesktopPlugins {
             return Err(io::Error::other("invalid id or filename mismatch"));
         }
         if manifest.enabled == Some(false) {
-            return Ok(());
+            self.disabled.push(manifest.id);
+            return Ok(bytes);
         }
         let Renderers { tabs, diff } = manifest.renderers;
         let Behavior { list_intent } = manifest.behavior;
@@ -212,7 +275,7 @@ impl DesktopPlugins {
         self.renderers.diff = self.renderers.diff.or(diff);
         self.behavior.list_intent = self.behavior.list_intent.or(list_intent);
         self.active.push(manifest.id);
-        Ok(())
+        Ok(bytes)
     }
 }
 
@@ -245,6 +308,78 @@ mod tests {
     }
 
     #[test]
+    fn display_install_reloads_review_and_preserves_existing_files_and_claims() {
+        let root = tempfile::tempdir().unwrap();
+        let _guard = crate::platform::paths::TestDesktopPathsGuard::install(root.path());
+        let dir = root.path().join("config/plugins");
+        let install = |name: &str, contents: &str| {
+            let source = root.path().join(name);
+            fs::write(&source, contents).unwrap();
+            DesktopPluginChange::InstallDisplay(source.display().to_string()).apply()
+        };
+        assert!(install("wrong.json", EXAMPLE).is_err());
+        assert!(install("review.json", &EXAMPLE.replace("desktop", "cli")).is_err());
+        let registry = install("review.json", EXAMPLE).unwrap();
+        assert_eq!(registry.active, ["review"]);
+        assert_eq!(registry.diff(), Diff::Split);
+        assert_eq!(registry.tabs(), Tabs::Stacked);
+        assert_eq!(registry.list_intent(), ListIntent::Inline);
+        assert!(install("aa.json", &EXAMPLE.replace("review", "aa")).is_err());
+        assert!(!dir.join("aa.json").exists());
+        let disabled = r#"{"schema_version":1,"host":"desktop","id":"review","enabled":false}"#;
+        assert!(install("review.json", disabled).is_err());
+        assert_eq!(
+            fs::read_to_string(dir.join("review.json")).unwrap(),
+            EXAMPLE
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn display_install_rejects_symlinks_at_source_directory_and_destination() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let _guard = crate::platform::paths::TestDesktopPathsGuard::install(root.path());
+        let source = root.path().join("review.json");
+        let dir = root.path().join("config/plugins");
+        let external = root.path().join("outside");
+        fs::create_dir(&external).unwrap();
+        fs::create_dir(root.path().join("config")).unwrap();
+        fs::write(&source, EXAMPLE).unwrap();
+        symlink(&external, &dir).unwrap();
+        assert!(DesktopPlugins::install_display(&source).is_err());
+        assert!(!external.join("review.json").exists());
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let alias = external.join("review.json");
+        symlink(&source, &alias).unwrap();
+        assert!(DesktopPlugins::install_display(&alias).is_err());
+        symlink(external.join("absent"), dir.join("review.json")).unwrap();
+        assert!(DesktopPlugins::install_display(&source).is_err());
+        assert!(!external.join("absent").exists());
+    }
+
+    #[test]
+    fn renderer_install_is_local_reloaded_and_never_replaces_an_existing_id() {
+        let root = tempfile::tempdir().unwrap();
+        let _guard = crate::platform::paths::TestDesktopPathsGuard::install(root.path());
+        let src = root.path().join("source.json");
+        let manifest = r#"{"schema_version":1,"host":"desktop","host_api":1,"id":"links","version":1,"contract":"web.search@1","renderer":"link_cards"}"#;
+        let install = || DesktopPluginChange::InstallRenderer(src.display().to_string()).apply();
+        fs::write(&src, manifest.replace("desktop", "cli")).unwrap();
+        assert!(install().is_err());
+        fs::write(&src, manifest).unwrap();
+        let plugins = install().unwrap();
+        assert!(plugins.extensions.active().contains("web.search@1"));
+        assert!(root.path().join("config/extensions/links.json").exists());
+        fs::write(&src, manifest.replace("search", "other")).unwrap();
+        assert!(install().is_err());
+        let plugins = DesktopPluginChange::Reload.apply().unwrap();
+        assert!(plugins.extensions.active().contains("web.search@1"));
+        assert!(!plugins.extensions.active().contains("web.other@1"));
+    }
+
+    #[test]
     fn slots_are_merged_in_filename_order_and_conflicts_are_atomic() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
@@ -261,6 +396,7 @@ mod tests {
         add("a", r#""enabled":false,"renderers":{"tabs":"stacked"}"#);
         let registry = DesktopPlugins::load_from(dir);
         assert_eq!(registry.active, ["aa", "zz"]);
+        assert_eq!(registry.disabled, ["a"]);
         assert_eq!(registry.diagnostics.len(), 1);
         assert!(registry.diagnostics[0].contains("bb.json"));
         assert_eq!(registry.tabs(), Tabs::Selectable);

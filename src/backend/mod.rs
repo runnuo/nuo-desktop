@@ -1,11 +1,17 @@
 //! Unified Wire-only backend connection manager (`[INV-DESK-01]`).
 
 pub mod bridge;
+pub(crate) mod catalog;
+mod companion;
+pub(crate) mod data;
+mod discover;
 pub mod local;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(all(test, target_os = "linux"))]
+mod computer_use;
 mod wire;
 use nuo_protocol::{
     AgentRequest, AgentResponse, ControlRequest, MonitorAction, MonitorEvent, MonitoredThread,
@@ -35,6 +41,9 @@ pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
 /// active Wire client link to an external/remote `nuo-server`.
 pub struct BackendManager {
     local: Option<LocalOrchestrator>,
+    companion: Option<companion::Companion>,
+    server_id: Option<String>,
+    login: Option<discover::Login>,
     req_tx: Option<mpsc::Sender<Command>>,
     pump_task: Option<JoinHandle<()>>,
     active_kind: Option<ActiveBackendKind>,
@@ -44,6 +53,9 @@ impl BackendManager {
     pub fn new() -> Self {
         Self {
             local: None,
+            companion: None,
+            server_id: None,
+            login: None,
             req_tx: None,
             pump_task: None,
             active_kind: None,
@@ -72,30 +84,53 @@ impl BackendManager {
                 })
             }
             mode => {
-                let (kind, remote) = match mode {
+                let managed = mode == StartupMode::Managed;
+                let remote = match mode {
                     StartupMode::Remote { url, token } => {
                         let token = token
                             .filter(|s| !s.trim().is_empty())
                             .or_else(|| std::env::var("NUO_TOKEN").ok());
-                        (
-                            ActiveBackendKind::Remote,
-                            Some(nuo_host::websocket::RemoteServer::parse(&url, token)?),
-                        )
+                        Some(nuo_host::websocket::RemoteServer::parse(&url, token)?)
                     }
-                    _ => (ActiveBackendKind::LocalDaemon, None),
+                    _ => None,
                 };
-                let (endpoint, socket, hello) = Socket::open(remote).await?;
-                let (tx, rx) = mpsc::channel(128);
-                self.req_tx = Some(tx);
-                self.active_kind = Some(kind);
-                self.pump_task = Some(tokio::spawn(socket.pump(rx, hello, event_tx, on_wake)));
+                let (endpoint, socket, hello) = if managed {
+                    let (companion, socket, hello) = companion::Companion::start().await?;
+                    self.companion = Some(companion);
+                    ("Private plugin runtime".into(), socket, hello)
+                } else {
+                    Socket::open(remote).await?
+                };
+                let kind = socket.kind();
+                self.attach_wire(socket, hello, event_tx, on_wake);
                 Ok(ConnectedInfo { kind, endpoint })
             }
         }
     }
 
+    fn attach_wire(
+        &mut self,
+        socket: Socket,
+        hello: nuo_protocol::wire::ServerHelloInfo,
+        events: Option<bridge::UiSender>,
+        wake: WakeFn,
+    ) {
+        self.server_id = Some(hello.server_id.clone());
+        let (tx, rx) = mpsc::channel(128);
+        self.req_tx = Some(tx);
+        self.active_kind = Some(socket.kind());
+        self.pump_task = Some(tokio::spawn(socket.pump(rx, hello, events, wake)));
+    }
+
     async fn send_control(&self, request: ControlRequest) -> Result<Option<String>, String> {
-        let Some(req_tx) = self.req_tx.as_ref() else {
+        Self::control_on(self.req_tx.as_ref(), request).await
+    }
+
+    async fn control_on(
+        channel: Option<&mpsc::Sender<Command>>,
+        request: ControlRequest,
+    ) -> Result<Option<String>, String> {
+        let Some(req_tx) = channel else {
             return Err("not connected to any Nuo backend".to_string());
         };
         let deadline = if matches!(request, ControlRequest::PurgeThreads { .. }) {
@@ -118,8 +153,13 @@ impl BackendManager {
         if self.local.is_some() {
             return Ok(PluginInventory::default());
         }
-        let payload = self
-            .send_control(ControlRequest::QueryPluginInventory)
+        Self::inventory_on(self.req_tx.as_ref()).await
+    }
+
+    async fn inventory_on(
+        channel: Option<&mpsc::Sender<Command>>,
+    ) -> Result<PluginInventory, String> {
+        let payload = Self::control_on(channel, ControlRequest::QueryPluginInventory)
             .await?
             .ok_or_else(|| "QueryPluginInventory returned empty payload".to_string())?;
         let inventory: PluginInventory = serde_json::from_str(&payload)
@@ -226,9 +266,10 @@ impl BackendManager {
         &mut self,
         project: String,
         role: Option<String>,
+        draft_id: Option<uuid::Uuid>,
     ) -> Result<(), String> {
         if let Some(local) = self.local.as_mut() {
-            return local.create_thread(project, None).await;
+            return local.create_thread(project, None, draft_id).await;
         }
         let Some(req_tx) = self.req_tx.as_ref() else {
             return Err("not connected to any Nuo backend".to_string());
@@ -240,6 +281,7 @@ impl BackendManager {
         req_tx
             .try_send(Command::Subscribe {
                 target: ThreadTarget::New { options },
+                draft_id,
                 project: (!project.trim().is_empty()).then(|| PathBuf::from(project)),
             })
             .map_err(|e| format!("Wire queue: {e}"))
@@ -255,6 +297,7 @@ impl BackendManager {
         };
         req_tx
             .try_send(Command::Subscribe {
+                draft_id: None,
                 target: ThreadTarget::Attach {
                     id: Some(thread_id),
                 },
@@ -400,6 +443,19 @@ impl BackendManager {
         self.send_request(Some(thread_id), AgentRequest::SlashCommand(text))
     }
 
+    /// Inspect the current session or reconnect one configured server. Never
+    /// upgrade a discovered WebSocket fallback to local IPC privileges.
+    pub fn mcp_servers(&self, thread_id: String, reconnect: Option<String>) -> Result<(), String> {
+        if self.active_kind != Some(ActiveBackendKind::LocalDaemon) {
+            return Err("MCP management requires a local Socket connection".into());
+        }
+        let request = match reconnect {
+            Some(name) => AgentRequest::ReconnectMcpServer { name },
+            None => AgentRequest::QueryThreadContext,
+        };
+        self.send_request(Some(thread_id), request)
+    }
+
     /// Ask the server for composer completions for the given text/cursor.
     pub fn complete_composer(
         &self,
@@ -428,6 +484,22 @@ impl BackendManager {
             return Ok(());
         }
         self.send_request(None, AgentRequest::ToggleFavorite { id: model })
+    }
+
+    /// Standalone credentials must never be routed to a Wire connection.
+    async fn configure_local_provider(
+        &mut self,
+        provider: &str,
+        model: &str,
+        key: crate::state::ProviderKey,
+    ) -> Result<(), String> {
+        let local = self
+            .local
+            .as_mut()
+            .ok_or("Switch to Standalone mode to set a local API key.")?;
+        local
+            .configure_provider(provider, model, key.into_inner())
+            .await
     }
 
     /// Ask a Wire server to refresh provider model catalogs.
@@ -473,7 +545,7 @@ impl BackendManager {
     /// Interrupt an active round on `thread_id`.
     pub async fn interrupt_round(&self, thread_id: String) -> Result<(), String> {
         if let Some(local) = self.local.as_ref() {
-            local.interrupt();
+            local.interrupt(&thread_id).await;
             return Ok(());
         }
         let _ = self
@@ -557,8 +629,7 @@ impl BackendManager {
             .map_err(|e| format!("Wire queue: {e}"))
     }
 
-    /// Drop the active Wire link or shut down the in-process local orchestrator.
-    pub async fn disconnect(&mut self) {
+    async fn stop_wire(&mut self) {
         self.req_tx = None;
         if let Some(mut task) = self.pump_task.take()
             && tokio::time::timeout(std::time::Duration::from_secs(1), &mut task)
@@ -568,9 +639,19 @@ impl BackendManager {
             task.abort();
             let _ = task.await;
         }
+    }
+
+    /// Drop the active Wire link or shut down the in-process local orchestrator.
+    pub async fn disconnect(&mut self) {
+        self.cancel_login(None).await;
+        self.stop_wire().await;
         if let Some(local) = self.local.take() {
             local.shutdown().await;
         }
+        if let Some(mut companion) = self.companion.take() {
+            companion.shutdown().await;
+        }
+        self.server_id = None;
         self.active_kind = None;
     }
 }
@@ -623,7 +704,15 @@ pub(crate) async fn forward_agent_response(
 ) {
     match response {
         AgentResponse::ThreadSubscribed { thread_id, .. } => {
-            send_and_wake(tx, UiEvent::ThreadSubscribed { thread_id }, on_wake).await;
+            send_and_wake(
+                tx,
+                UiEvent::ThreadSubscribed {
+                    thread_id,
+                    draft_id: None,
+                },
+                on_wake,
+            )
+            .await;
         }
         AgentResponse::ThreadSnapshot(snapshot) => {
             send_and_wake(tx, UiEvent::ThreadSnapshotLoaded(snapshot), on_wake).await;
@@ -718,7 +807,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_sessions_restore_their_own_workspace_when_reopened() {
+        let tmp = tempfile::tempdir().expect("test directory");
+        let store = DesktopThreadStore::open_in(tmp.path().join("threads"));
+        let (tx, mut rx) = bridge::UiSender::channel(32);
+        let mut local = LocalOrchestrator::start(store, Some(tx), Arc::new(|| {})).await;
+        let mut check_workspace = |path: &std::path::Path| {
+            let snapshot = std::iter::from_fn(|| rx.try_recv().ok())
+                .find_map(|event| match event {
+                    UiEvent::ThreadSnapshotLoaded(snapshot) => Some(snapshot),
+                    _ => None,
+                })
+                .expect("local session snapshot");
+            let harness = snapshot.harness_state.expect("local harness state");
+            assert_eq!(harness.workspace.as_deref(), path.to_str());
+            snapshot.thread_id
+        };
+
+        let first = tmp.path().join("first project");
+        let second = tmp.path().join("second");
+        for project in [&first, &second] {
+            std::fs::create_dir(project).expect("project directory");
+        }
+        local
+            .create_thread(first.display().to_string(), None, None)
+            .await
+            .expect("first session");
+        let id = check_workspace(&first);
+        local
+            .create_thread(second.display().to_string(), None, None)
+            .await
+            .expect("second session");
+        assert_ne!(check_workspace(&second), id);
+        local.select_thread(id.clone()).await.expect("reopen first");
+        assert_eq!(check_workspace(&first), id);
+        local.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn local_monolithic_mode_creates_lists_and_deletes_threads_without_server() {
+        use crate::state::{AppState, BackendCmd, ConnectionState, UserAction, reducer};
+
         let tmp = tempfile::tempdir().expect("tempdir");
         let _guard = crate::platform::paths::TestDesktopPathsGuard::install(tmp.path());
 
@@ -732,18 +861,72 @@ mod tests {
             .expect("local monolithic connect succeeds");
         assert_eq!(connected.kind, ActiveBackendKind::Local);
 
+        let mut state = AppState::new(&StartupMode::Local, None, vec![]);
+        state.connection = ConnectionState::Ready {
+            kind: connected.kind,
+            endpoint: connected.endpoint,
+        };
+        state.workspace_path = tmp.path().to_owned();
+        reducer::apply_action(&mut state, UserAction::OpenModelPicker);
+        state.local_provider.key.set("simulated-local-key");
+        let mut configure = reducer::apply_action(&mut state, UserAction::ConfigureLocalProvider);
+        assert!(state.local_provider.key.as_str().is_empty());
+        assert!(!format!("{configure:?}").contains("simulated-local-key"));
+        let Some(BackendCmd::ConfigureLocalProvider {
+            provider,
+            model,
+            api_key,
+        }) = configure.pop()
+        else {
+            panic!("expected standalone configuration");
+        };
         manager
-            .create_thread(tmp.path().display().to_string(), None)
+            .configure_local_provider(&provider, &model, api_key)
+            .await
+            .unwrap();
+        while let Ok(event) = rx.try_recv() {
+            reducer::apply_event(&mut state, event);
+        }
+        reducer::apply_event(&mut state, UiEvent::LocalProviderConfigured);
+        assert_eq!(state.local_model(), Some("gpt-5.4"));
+        let open = reducer::apply_action(&mut state, UserAction::CreateThread);
+        assert!(
+            !open
+                .iter()
+                .any(|cmd| matches!(cmd, BackendCmd::CreateThread { .. }))
+        );
+        assert!(manager.list_threads().await.unwrap().is_empty());
+        assert!(reducer::apply_action(&mut state, UserAction::SubmitDraft).is_empty());
+        state.home_draft.set("A local draft");
+        let commands = reducer::apply_action(&mut state, UserAction::SubmitDraft);
+        let [
+            BackendCmd::CreateThread {
+                project,
+                role,
+                draft_id: Some(id),
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("expected one tracked creation");
+        };
+        assert!(reducer::apply_action(&mut state, UserAction::SubmitDraft).is_empty());
+        manager
+            .create_thread(project.clone(), role.clone(), Some(*id))
             .await
             .expect("create local thread succeeds");
 
-        let mut subscribed_id = None;
+        let mut pending = Vec::new();
         while let Ok(ev) = rx.try_recv() {
-            if let UiEvent::ThreadSubscribed { thread_id } = ev {
-                subscribed_id = Some(thread_id);
+            if let UiEvent::ThreadSubscribed { draft_id, .. } = &ev {
+                assert_eq!(*draft_id, Some(*id));
             }
+            pending.extend(reducer::apply_event(&mut state, ev));
         }
-        let thread_id = subscribed_id.expect("received ThreadSubscribed for local thread");
+        let thread_id = state.session.thread_id.clone().expect("subscribed locally");
+        assert!(pending.contains(&BackendCmd::SendPrompt {
+            thread_id: thread_id.clone(),
+            text: "A local draft".into(),
+        }));
 
         assert!(
             manager

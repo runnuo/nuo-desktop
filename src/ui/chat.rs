@@ -1,12 +1,13 @@
-//! Session page: compact header, centered OpenCode-style timeline (right-aligned
+//! Session page: centered OpenCode-style timeline (right-aligned
 //! user bubbles, flat assistant prose, compact tool/reasoning rows), find bar.
 
-use optics_ui::{Align, Color, FontFamily, Frame, Insets, Style};
+use optics_app::ui::{Align, Color, FontFamily, Frame, Insets, Style};
 
 use crate::state::session_view::{
     ChatMessage, ChatRole, ToolCard, ToolCardStatus, format_tool_header, message_matches,
 };
 use crate::state::{AppState, UserAction};
+use crate::ui::hints::Hint;
 use crate::ui::layout::{DOCK_SIDE, LayoutMetrics, metric, text};
 use crate::ui::markdown;
 use crate::ui::theme::{self, Palette};
@@ -29,15 +30,6 @@ pub fn build(
     let icons = state.icons;
     let content_w = metrics.content_w;
 
-    // Session header
-    let title = state.current_thread().map(|t| t.title.clone());
-    let agent_label = state.session.header_identity_label().map(|raw| {
-        raw.chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect::<String>()
-    });
-    let project = state.session_workspace();
-    let project_label = super::project_name(&project);
     let model_label = if state.session.model.is_empty()
         || state.session.model == nuo_protocol::unavailable::NO_PROVIDER_ID
     {
@@ -54,104 +46,6 @@ pub fn build(
         .flex(1.0)
         .gap(0.0)
         .show(|f| {
-            // Header rail (sticky above the timeline)
-            f.push_id("chat_meta");
-            f.row()
-                .height(metric::HEADER)
-                .padding_xy(DOCK_SIDE, 0.0)
-                .items_center()
-                .gap(8.0)
-                .show(|f| {
-                    if let Some(agent) = agent_label.as_deref().filter(|s| !s.trim().is_empty()) {
-                        f.text(agent)
-                            .max_width(content_w * 0.24)
-                            .size(text::UI)
-                            .weight(600.0)
-                            .color(p.accent)
-                            .ellipsis()
-                            .show();
-                        if state.session.unattended {
-                            f.text("auto")
-                                .size(text::SMALL)
-                                .weight(600.0)
-                                .color(p.warning)
-                                .show();
-                        }
-                        if state.session.confinement == Some(false) {
-                            f.text("open")
-                                .size(text::SMALL)
-                                .weight(600.0)
-                                .color(p.warning)
-                                .show();
-                        }
-                        f.text("·").size(text::UI).color(p.faint).show();
-                    }
-                    f.text(project_label)
-                        .max_width(content_w * 0.26)
-                        .size(text::UI)
-                        .color(p.muted)
-                        .ellipsis()
-                        .show();
-                    f.text("/").size(text::UI).color(p.faint).show();
-                    let heading = title.unwrap_or_else(|| "New session".to_string());
-                    f.text(&heading)
-                        .size(text::UI)
-                        .weight(530.0)
-                        .color(p.text)
-                        .ellipsis()
-                        .flex(1.0)
-                        .show();
-                    if state.session.is_streaming {
-                        f.text("●").size(7.0).color(p.accent).show();
-                        if let Some(activity) = &state.session.activity {
-                            f.text(activity)
-                                .size(text::SMALL)
-                                .color(p.muted)
-                                .ellipsis()
-                                .show();
-                        }
-                    }
-                    if metrics.content_w >= 500.0
-                        && let Some(tokens) = state.session.context_tokens
-                    {
-                        f.text(&format!("{tokens} tokens"))
-                            .size(text::MICRO)
-                            .color(p.faint)
-                            .show();
-                    }
-                    f.push_style(Style::new().with_font_size(16.0).with_fg(p.muted));
-                    if f.icon_action("chat_find_toggle", icons.search)
-                        .tooltip("Find in session (Ctrl+F)")
-                        .active(state.find.open)
-                        .subtle()
-                        .size(28.0, metric::ROW)
-                        .show()
-                        .clicked
-                    {
-                        actions.push(UserAction::ToggleFind);
-                    }
-                    if f.icon_action("chat_copy_transcript", icons.copy)
-                        .tooltip("Copy transcript")
-                        .subtle()
-                        .size(28.0, metric::ROW)
-                        .show()
-                        .clicked
-                    {
-                        actions.push(UserAction::CopyTranscript);
-                    }
-                    if state.tabs.open.len() == 1
-                        && f.icon_action("close_only_session", icons.close)
-                            .tooltip("Close session (Ctrl+W)")
-                            .size(28.0, metric::ROW)
-                            .show()
-                            .clicked
-                    {
-                        actions.push(UserAction::TabClose(0));
-                    }
-                    f.pop_style();
-                });
-            f.pop_id();
-
             // Find bar
             if state.find.open {
                 f.push_id("find_bar");
@@ -162,12 +56,10 @@ pub fn build(
                         .gap(6.0)
                         .padding_xy(6.0, 0.0)
                         .bg(p.layer1)
-                        .border(p.border_muted)
-                        .border_width(1.0)
                         .corner_radii(metric::RADIUS_LG)
                         .show(|f| {
                             f.field("find_input", &mut state.find.query)
-                                .placeholder("Find in session…")
+                                .placeholder("Find in thread…")
                                 .height(28.0)
                                 .style(
                                     Style::new()
@@ -197,28 +89,28 @@ pub fn build(
                                 .color(p.faint)
                                 .show();
                             if f.icon_action("find_prev", icons.up)
-                                .tooltip("Previous match")
                                 .subtle()
                                 .size(24.0, 24.0)
                                 .show()
+                                .hint(&state.hints, "Previous match")
                                 .clicked
                             {
                                 actions.push(UserAction::PrevFindMatch);
                             }
                             if f.icon_action("find_next", icons.down)
-                                .tooltip("Next match")
                                 .subtle()
                                 .size(24.0, 24.0)
                                 .show()
+                                .hint(&state.hints, "Next match")
                                 .clicked
                             {
                                 actions.push(UserAction::NextFindMatch);
                             }
                             if f.icon_action("find_close", icons.close)
-                                .tooltip("Close find")
                                 .subtle()
                                 .size(24.0, 24.0)
                                 .show()
+                                .hint(&state.hints, "Close find")
                                 .clicked
                             {
                                 actions.push(UserAction::CloseFind);
@@ -230,8 +122,8 @@ pub fn build(
 
             f.spacer(2.0);
 
-            if empty(state) {
-                render_empty(f, &p, state, metrics);
+            if state.session.transcript_empty() {
+                super::home::heading(f, state, metrics);
                 return;
             }
 
@@ -258,7 +150,7 @@ pub fn build(
 
             f.scroll_area("chat_messages_scroll")
                 .flex(1.0)
-                .anchor(optics_ui::ScrollAnchor::End)
+                .anchor(optics_app::ui::ScrollAnchor::End)
                 .show(|f| {
                     f.row()
                         .width(metrics.dock_w)
@@ -278,16 +170,10 @@ pub fn build(
                                             &p,
                                             idx,
                                             msg,
-                                            &state.session.tool_display,
-                                            state.session.workspace_root.as_deref(),
-                                            ViewContext {
-                                                state: &state.session.ui_view_state,
-                                                plugins: &state.desktop_plugins,
-                                            },
+                                            state,
                                             marks.get(idx).copied().unwrap_or(MatchMark::None),
                                             &model_label,
                                             content_w,
-                                            icons,
                                             actions,
                                         );
                                         f.pop_id();
@@ -308,6 +194,8 @@ pub fn build(
                                                 state.session.active_speaker.as_ref()
                                             {
                                                 render_speaker_badge(f, &p, sid, sname);
+                                            } else {
+                                                assistant_header(f, &p, icons);
                                             }
                                             if !state.session.streaming_reasoning.is_empty() {
                                                 render_reasoning_block(
@@ -343,7 +231,9 @@ pub fn build(
                                                     actions,
                                                 );
                                             }
-                                            if state.session.is_streaming {
+                                            if state.session.is_streaming
+                                                && state.session.pending_permission.is_none()
+                                            {
                                                 render_working(
                                                     f,
                                                     &p,
@@ -353,6 +243,7 @@ pub fn build(
                                         });
                                         f.pop_id();
                                     }
+                                    super::computer_use::timeline(f, state, content_w, actions);
                                 });
                         });
                 });
@@ -369,6 +260,19 @@ fn speaker_tint(p: &Palette, key: &str) -> Color {
         1 => p.success,
         _ => p.warning,
     }
+}
+
+fn assistant_header(f: &mut Frame<'_>, p: &Palette, icons: super::icons::IconSet) {
+    f.row().items_center().gap(7.).height(26.).show(|f| {
+        f.push_style(Style::new().with_fg(p.accent));
+        f.icon(icons.brand, 18.);
+        f.pop_style();
+        f.text("Nuo")
+            .size(text::UI)
+            .weight(630.)
+            .color(p.text)
+            .show();
+    });
 }
 
 fn render_speaker_badge(f: &mut Frame<'_>, p: &Palette, speaker_id: &str, speaker_name: &str) {
@@ -399,301 +303,25 @@ fn render_working(f: &mut Frame<'_>, p: &Palette, activity: Option<&str>) {
     });
 }
 
-pub(super) fn welcome(
-    state: &AppState,
-    f: &mut Frame<'_>,
-    actions: &mut Vec<UserAction>,
-    metrics: &LayoutMetrics,
-) {
-    use crate::state::ConnectionState;
-    let p = theme::palette(f);
-    let icons = state.icons;
-    let workspace = state.workspace_path.display().to_string();
-    let width = metrics.content_w.min(432.0);
-    let ready = matches!(state.connection, ConnectionState::Ready { .. });
-    let connecting = matches!(state.connection, ConnectionState::Connecting { .. });
-    let compact = metrics.window_h < 620.0;
-    f.column()
-        .flex(1.0)
-        .align(Align::Center)
-        .cross(Align::Center)
-        .gap(if compact { 12.0 } else { 22.0 })
-        .show(|f| {
-            f.column()
-                .cross(Align::Center)
-                .gap(if compact { 6.0 } else { 12.0 })
-                .show(|f| {
-                    f.push_style(Style::new().with_fg(p.accent));
-                    f.icon(icons.brand, if compact { 36.0 } else { 54.0 });
-                    f.pop_style();
-                    f.text("Welcome to Nuo")
-                        .size(if compact { 22.0 } else { 27.0 })
-                        .weight(600.0)
-                        .color(p.text)
-                        .show();
-                });
-            f.column()
-                .width(width)
-                .cross(Align::Stretch)
-                .gap(10.0)
-                .show(|f| {
-                    let (picker, ()) = f
-                        .row()
-                        .id_label("choose_workspace", "Change workspace")
-                        .tooltip(&workspace)
-                        .items_center()
-                        .gap(12.0)
-                        .padding_xy(14.0, 14.0)
-                        .bg(p.composer_fill)
-                        .border_width(1.0)
-                        .border(p.border)
-                        .style(
-                            Style::new()
-                                .with_bg_hover(p.layer2)
-                                .with_bg_pressed(p.layer3),
-                        )
-                        .corner_radii(metric::RADIUS_LG)
-                        .show(|f| {
-                            f.column()
-                                .width(38.0)
-                                .height(38.0)
-                                .cross(Align::Center)
-                                .align(Align::Center)
-                                .bg(p.accent.with_alpha(30))
-                                .corner_radii(11.0)
-                                .show(|f| {
-                                    f.push_style(Style::new().with_fg(p.accent));
-                                    f.icon(icons.folder, 21.0);
-                                    f.pop_style();
-                                });
-                            f.column()
-                                .flex(1.0)
-                                .gap(3.0)
-                                .cross(Align::Stretch)
-                                .show(|f| {
-                                    f.text(super::project_name(&workspace))
-                                        .size(text::PROSE)
-                                        .weight(590.0)
-                                        .color(p.text)
-                                        .ellipsis()
-                                        .show();
-                                    f.text(&workspace)
-                                        .size(text::SMALL)
-                                        .color(p.muted)
-                                        .ellipsis()
-                                        .show();
-                                });
-                            f.push_style(Style::new().with_fg(p.muted));
-                            f.text("Change").size(text::SMALL).color(p.muted).show();
-                            f.icon(icons.right, 14.0);
-                            f.pop_style();
-                        });
-                    if picker.clicked {
-                        super::choose_workspace(actions);
-                    }
-                    let label = if ready {
-                        "New session"
-                    } else if connecting {
-                        "Connecting…"
-                    } else {
-                        "Connect to a backend"
-                    };
-                    let ink = if p.dark { p.bg_deep } else { p.bg_base };
-                    let (start, ()) = f
-                        .row()
-                        .id_label("start_session", label)
-                        .height(42.0)
-                        .align(Align::Center)
-                        .items_center()
-                        .gap(8.0)
-                        .corner_radii(12.0)
-                        .disabled(connecting)
-                        .tooltip(if ready {
-                            "Start a session (Ctrl+N)"
-                        } else {
-                            "Connections"
-                        })
-                        .bg(p.accent)
-                        .style(
-                            Style::new()
-                                .with_bg_hover(p.accent_hover)
-                                .with_bg_pressed(p.accent.lerp(ink, 0.12)),
-                        )
-                        .show(|f| {
-                            f.push_style(Style::new().with_fg(ink));
-                            f.icon(if ready { icons.plus } else { icons.plug }, 17.0);
-                            f.pop_style();
-                            f.text(label)
-                                .size(text::PROSE)
-                                .weight(570.0)
-                                .color(ink)
-                                .show();
-                        });
-                    if start.clicked && !connecting {
-                        actions.push(if ready {
-                            UserAction::CreateThread
-                        } else {
-                            UserAction::ToggleConnectionPanel
-                        });
-                    }
-                });
-            if ready && !state.threads.is_empty() {
-                f.column()
-                    .width(width)
-                    .cross(Align::Stretch)
-                    .gap(3.0)
-                    .show(|f| {
-                        f.text("Recent sessions")
-                            .color(p.muted)
-                            .size(text::SMALL)
-                            .show();
-                        for thread in state.threads.iter().take(if compact { 2 } else { 3 }) {
-                            f.push_id(&thread.id);
-                            let (response, ()) = f
-                                .row()
-                                .id_label("resume", &thread.title)
-                                .tooltip(&thread.workspace)
-                                .height(34.0)
-                                .padding_xy(8.0, 0.0)
-                                .items_center()
-                                .corner_radii(metric::RADIUS)
-                                .gap(8.0)
-                                .style(
-                                    Style::new()
-                                        .with_bg_hover(p.hover)
-                                        .with_bg_pressed(p.pressed),
-                                )
-                                .show(|f| {
-                                    f.push_style(Style::new().with_fg(p.faint));
-                                    f.icon(icons.history, 16.0);
-                                    f.pop_style();
-                                    f.text(&thread.title)
-                                        .size(text::UI)
-                                        .flex(1.0)
-                                        .ellipsis()
-                                        .show();
-                                    f.text(super::project_name(&thread.workspace))
-                                        .max_width(width * 0.35)
-                                        .ellipsis()
-                                        .size(text::SMALL)
-                                        .color(p.muted)
-                                        .show();
-                                });
-                            if response.clicked {
-                                actions.push(UserAction::SelectThread(thread.id.clone()));
-                            }
-                            f.pop_id();
-                        }
-                    });
-            }
-        });
-}
-
-pub(super) fn empty(state: &AppState) -> bool {
-    let session = &state.session;
-    session.messages.is_empty()
-        && session.streaming_text.is_empty()
-        && session.streaming_reasoning.is_empty()
-        && session.streaming_tools.is_empty()
-        && session.commands.is_empty()
-        && !session.is_streaming
-}
-
-fn render_empty(f: &mut Frame<'_>, p: &Palette, state: &mut AppState, metrics: &LayoutMetrics) {
-    let compact = metrics.window_h < 610.0;
-    f.column()
-        .flex(1.0)
-        .align(if compact { Align::Center } else { Align::End })
-        .cross(Align::Center)
-        .gap(12.0)
-        .show(|f| {
-            f.push_style(Style::new().with_fg(p.accent));
-            f.icon(state.icons.brand, 40.0);
-            f.pop_style();
-            f.text("What shall we build?")
-                .size(22.0)
-                .weight(600.0)
-                .color(p.text)
-                .show();
-            let local = state.is_local();
-            let caption = if local {
-                "Paste code or describe a task to get started."
-            } else {
-                "Type a request or choose a starting point."
-            };
-            f.text(caption)
-                .max_width(metrics.content_w)
-                .align(Align::Center)
-                .color(p.muted)
-                .size(text::UI)
-                .show();
-            let starters = if local {
-                [
-                    ("Explain", "Explain how this code works:\n"),
-                    (
-                        "Review",
-                        "Review this code for regressions and missing tests:\n",
-                    ),
-                    ("Plan", "Create an implementation plan for "),
-                ]
-            } else {
-                [
-                    (
-                        "Explore",
-                        "Explain the project architecture and identify the main entry points.",
-                    ),
-                    (
-                        "Review",
-                        "Review the current changes for regressions and missing tests.",
-                    ),
-                    ("Plan", "Create an implementation plan for "),
-                ]
-            };
-            f.row().gap(6.0).show(|f| {
-                for ((label, prompt), icon) in starters.into_iter().zip([
-                    state.icons.search,
-                    state.icons.check,
-                    state.icons.tasks,
-                ]) {
-                    if f.action(label)
-                        .icon(icon)
-                        .style(
-                            Style::new()
-                                .with_bg(p.layer1)
-                                .with_border_width(0.0)
-                                .with_padding(10.0),
-                        )
-                        .height(32.0)
-                        .disabled(!state.composer_buf.as_str().trim().is_empty())
-                        .tooltip(prompt)
-                        .show()
-                        .clicked
-                    {
-                        state.composer_buf.set(prompt);
-                    }
-                }
-            });
-            if !compact {
-                f.spacer(12.0);
-            }
-        });
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_message(
     f: &mut Frame<'_>,
     p: &Palette,
     msg_idx: usize,
     msg: &ChatMessage,
-    tool_display: &std::collections::BTreeMap<String, nuo_ui_view::ToolDisplaySpec>,
-    workspace_root: Option<&std::path::Path>,
-    view_ctx: ViewContext<'_>,
+    state: &AppState,
     mark: MatchMark,
     model_label: &str,
     content_w: f32,
-    icons: crate::ui::icons::IconSet,
     actions: &mut Vec<UserAction>,
 ) {
+    let icons = state.icons;
+    let tool_display = &state.session.tool_display;
+    let workspace_root = state.session.workspace_root.as_deref();
+    let view_ctx = ViewContext {
+        state: &state.session.ui_view_state,
+        plugins: &state.desktop_plugins,
+    };
     let wrapper_bg = match mark {
         MatchMark::None => Color::TRANSPARENT,
         MatchMark::Match => p.selection.with_alpha(28),
@@ -715,10 +343,10 @@ fn render_message(
                         f.column()
                             .max_width(max_bubble)
                             .bg(p.layer2)
-                            .corner_radii([10.0, 4.0, 10.0, 10.0])
-                            .padding_xy(12.0, 8.0)
+                            .corner_radii([16., 16., 5., 16.])
+                            .padding_xy(14., 11.)
                             .show(|f| {
-                                markdown::render_markdown(f, &msg.text, max_bubble - 24.0, actions);
+                                markdown::render_markdown(f, &msg.text, max_bubble - 28., actions);
                             });
                     });
                 }
@@ -749,10 +377,10 @@ fn render_message(
                     f.row().items_center().gap(4.0).show(|f| {
                         super::flex_spacer(f);
                         if f.icon_action("user_copy", icons.copy)
-                            .tooltip("Copy message")
                             .subtle()
                             .size(22.0, 22.0)
                             .show()
+                            .hint(&state.hints, "Copy message")
                             .clicked
                         {
                             actions.push(UserAction::CopyText(msg.text.clone()));
@@ -769,6 +397,8 @@ fn render_message(
                 {
                     let speaker_id = msg.speaker_id.as_deref().unwrap_or(speaker_name);
                     render_speaker_badge(f, p, speaker_id, speaker_name);
+                } else {
+                    assistant_header(f, p, icons);
                 }
                 if let Some(reasoning) = &msg.reasoning {
                     render_reasoning_block(
@@ -799,15 +429,20 @@ fn render_message(
                 if !msg.text.is_empty() || !msg.tool_cards.is_empty() {
                     f.row().items_center().gap(6.0).show(|f| {
                         if !model_label.is_empty() {
-                            f.text(model_label).size(text::MICRO).color(p.faint).show();
+                            f.text(model_label)
+                                .size(text::MICRO)
+                                .color(p.faint)
+                                .max_width(content_w - 44.)
+                                .ellipsis()
+                                .show();
                         }
                         super::flex_spacer(f);
                         if !msg.text.is_empty()
                             && f.icon_action("assistant_copy", icons.copy)
-                                .tooltip("Copy reply")
                                 .subtle()
                                 .size(22.0, 22.0)
                                 .show()
+                                .hint(&state.hints, "Copy reply")
                                 .clicked
                         {
                             actions.push(UserAction::CopyText(msg.text.clone()));
@@ -889,7 +524,7 @@ fn render_reasoning_block(
             .padding(Insets::trbl(2.0, 0.0, 4.0, 10.0))
             .border(p.border_muted)
             .border_width(2.0)
-            .border_edges(optics_ui::BorderEdges::LEFT)
+            .border_edges(optics_app::ui::BorderEdges::LEFT)
             .show(|f| {
                 f.text(reasoning)
                     .max_width(content_w - 14.0)
@@ -903,7 +538,7 @@ fn render_reasoning_block(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_tool_rows(
+pub(super) fn render_tool_rows(
     f: &mut Frame<'_>,
     content_w: f32,
     cards: &[ToolCard],
@@ -997,8 +632,6 @@ fn render_tool_rows(
                                 .gap(4.0)
                                 .padding(8.0)
                                 .bg(p.code_bg)
-                                .border(p.border_muted)
-                                .border_width(1.0)
                                 .corner_radii(metric::RADIUS_LG)
                                 .show(|f| {
                                     if !card.arguments.is_empty() {

@@ -1,19 +1,114 @@
 //! Overlay surfaces: docked security checkpoints, modal dialogs (settings,
 //! model picker, connections, plugins), and the command palette.
 
-use nuo_protocol::{PluginAdmission, PluginKind};
-use optics_ui::patterns::{Dialog, DialogSize, Palette as CommandPalette, PaletteCommand};
-use optics_ui::{Align, BorderEdges, Color, FontFamily, Frame, Input, Insets, Style};
+mod connection;
+mod discover;
+mod local_provider;
+mod mcp;
+mod plugins;
+use optics_app::ui::patterns::{DialogSize, Palette as CommandPalette, PaletteCommand};
+use optics_app::ui::{
+    Align, Band, Color, FontFamily, Frame, Input, Insets, LayoutOpts, PlaceMode, PlaceOpts, Rect,
+    Style,
+};
+use optics_app::window::FileDialog;
 
-use crate::platform::config::RemoteProfile;
-use crate::state::PluginSummary;
 use crate::state::reducer;
 use crate::state::session_view::{ModelOption, transcript_markdown};
 use crate::state::settings::{AccentChoice, SettingsTab, ThemeMode};
-use crate::state::{AppState, ConnectionState, UserAction};
+use crate::state::{AppState, ConnectionState, ShellCommand, UserAction};
+use crate::ui::hints::Hint;
 use crate::ui::icons::IconSet;
 use crate::ui::layout::{metric, text};
 use crate::ui::theme::{self, Palette};
+
+/// Inset controls keep a stable fill as the pointer moves between fields.
+pub(super) fn field_style(p: &Palette) -> Style {
+    Style::new()
+        .with_bg(p.field_fill)
+        .with_bg_hover(Color::TRANSPARENT)
+        .with_border_width(0.)
+        .with_corner_radius(9.)
+        .with_padding(10.)
+}
+
+fn permission_details(f: &mut Frame<'_>, request: &nuo_protocol::PermissionRequest, width: f32) {
+    let p = theme::palette(f);
+    let tessera = crate::state::computer_use::operation(&request.tool);
+    let title = if let Some(title) = crate::state::computer_use::label(&request.tool) {
+        format!("Tessera · {title}")
+    } else if request.label.is_empty() {
+        request.tool.clone()
+    } else {
+        request.label.clone()
+    };
+    f.text(&title)
+        .size(text::H3)
+        .weight(600.0)
+        .color(p.text)
+        .max_width(width - 48.0)
+        .wrap(true)
+        .show();
+    let description = match tessera {
+        Some("reset") => {
+            "Returns transferred windows and stops apps launched in the Tessera domain."
+        }
+        Some("act") => {
+            "No matching click preview. Review the exact input and target before allowing."
+        }
+        Some("capture") => "The model will receive an image of the selected Tessera workspace.",
+        _ => &request.description,
+    };
+    if !description.is_empty() {
+        f.text(description)
+            .size(text::UI)
+            .color(p.muted)
+            .max_width(width - 48.)
+            .wrap(true)
+            .show();
+    }
+    let mut arguments = request.arguments.clone();
+    if tessera == Some("act") {
+        arguments = serde_json::from_str::<serde_json::Value>(&arguments)
+            .ok()
+            .and_then(|mut v| {
+                v.as_object_mut()?.remove("observation_token");
+                Some(v.to_string())
+            })
+            .unwrap_or_else(|| "Invalid input request".into());
+    }
+    if !(arguments.trim().is_empty() || tessera.is_some() && arguments.trim() == "{}") {
+        f.column()
+            .cross(Align::Stretch)
+            .padding(8.0)
+            .bg(p.code_bg)
+            .corner_radii(metric::RADIUS)
+            .show(|f| {
+                let render = |f: &mut Frame<'_>| {
+                    f.text(&arguments)
+                        .family(FontFamily::Mono)
+                        .size(text::SMALL)
+                        .color(p.muted)
+                        .max_width(width - 48.)
+                        .wrap(true)
+                        .show();
+                };
+                if tessera.is_some() && arguments.len() > 128 {
+                    f.scroll_area("tessera_args").height(84.).show(render);
+                } else {
+                    render(f);
+                }
+            });
+    }
+    if !request.scope.is_empty() {
+        f.text(&format!("Scope · {}", request.scope))
+            .size(text::SMALL)
+            .color(p.faint)
+            .max_width(width - 48.0)
+            .wrap(true)
+            .show();
+    }
+}
 
 /// Docked security checkpoints (permission / ask-user / stdin) above the composer.
 pub fn checkpoints(
@@ -23,15 +118,14 @@ pub fn checkpoints(
     actions: &mut Vec<UserAction>,
 ) {
     let p = theme::palette(f);
-    if let Some(perm) = state.session.pending_permission.clone() {
+    if let Some(perm) = &state.session.pending_permission {
         f.push_id("permission_overlay");
+        f.push_id(&perm.request.id);
         f.column()
             .cross(Align::Stretch)
             .gap(8.0)
             .padding(12.0)
             .bg(p.composer_fill)
-            .border(p.warning.with_alpha(80))
-            .border_width(1.0)
             .corner_radii(metric::RADIUS_LG)
             .shadow(p.raised_shadow)
             .show(|f| {
@@ -54,54 +148,17 @@ pub fn checkpoints(
                             .show();
                     }
                 });
-                let title = if perm.request.label.is_empty() {
-                    perm.request.tool.clone()
+                let tessera = crate::state::computer_use::operation(&perm.request.tool);
+                if !super::computer_use::review_panel(f, state, width, actions) {
+                    permission_details(f, &perm.request, width);
+                }
+                let approve = if tessera == Some("reset") && !perm.request.elevation {
+                    "Release control"
                 } else {
-                    perm.request.label.clone()
+                    "Allow once"
                 };
-                f.text(&title)
-                    .size(text::H3)
-                    .weight(600.0)
-                    .color(p.text)
-                    .max_width(width - 48.0)
-                    .wrap(true)
-                    .show();
-                if !perm.request.description.is_empty() {
-                    f.text(&perm.request.description)
-                        .size(text::UI)
-                        .color(p.muted)
-                        .max_width(width - 48.0)
-                        .wrap(true)
-                        .show();
-                }
-                if !perm.request.arguments.trim().is_empty() {
-                    f.column()
-                        .cross(Align::Stretch)
-                        .padding(8.0)
-                        .bg(p.code_bg)
-                        .border(p.border_muted)
-                        .border_width(1.0)
-                        .corner_radii(metric::RADIUS)
-                        .show(|f| {
-                            f.text(&perm.request.arguments)
-                                .family(FontFamily::Mono)
-                                .size(text::SMALL)
-                                .color(p.muted)
-                                .max_width(width - 48.0)
-                                .wrap(true)
-                                .show();
-                        });
-                }
-                if !perm.request.scope.is_empty() {
-                    f.text(&format!("Scope · {}", perm.request.scope))
-                        .size(text::SMALL)
-                        .color(p.faint)
-                        .max_width(width - 48.0)
-                        .wrap(true)
-                        .show();
-                }
                 f.row().items_center().gap(6.0).show(|f| {
-                    if f.action("Allow once")
+                    if f.action(approve)
                         .id("perm_allow_once")
                         .primary()
                         .height(metric::ROW)
@@ -114,11 +171,12 @@ pub fn checkpoints(
                             decision: nuo_protocol::PermissionDecision::Once,
                         });
                     }
-                    if f.action("Allow session")
-                        .id("perm_allow_session")
-                        .height(metric::ROW)
-                        .show()
-                        .clicked
+                    if tessera.is_none()
+                        && f.action("Allow session")
+                            .id("perm_allow_session")
+                            .height(metric::ROW)
+                            .show()
+                            .clicked
                     {
                         actions.push(UserAction::ResolvePermission {
                             thread_id: perm.thread_id.clone(),
@@ -126,7 +184,8 @@ pub fn checkpoints(
                             decision: nuo_protocol::PermissionDecision::Session,
                         });
                     }
-                    if !perm.request.one_off
+                    if tessera.is_none()
+                        && !perm.request.one_off
                         && !perm.request.elevation
                         && f.action("Allow always")
                             .id("perm_allow_always")
@@ -141,6 +200,22 @@ pub fn checkpoints(
                         });
                     }
                     super::flex_spacer(f);
+                    if tessera.is_some()
+                        && state.session.is_streaming
+                        && f.action("Stop turn")
+                            .id("stop_tessera_turn")
+                            .icon(state.icons.stop)
+                            .subtle()
+                            .height(metric::ROW)
+                            .show()
+                            .hint(
+                                &state.hints,
+                                "Stop the agent. Tessera may still hold the window.",
+                            )
+                            .clicked
+                    {
+                        actions.push(UserAction::InterruptRound);
+                    }
                     if f.action("Deny")
                         .id("perm_deny")
                         .subtle()
@@ -157,6 +232,7 @@ pub fn checkpoints(
                 });
             });
         f.pop_id();
+        f.pop_id();
     }
 
     if let Some(pending) = state.session.pending_question.clone() {
@@ -166,8 +242,6 @@ pub fn checkpoints(
             .gap(8.0)
             .padding(12.0)
             .bg(p.composer_fill)
-            .border(p.border)
-            .border_width(1.0)
             .corner_radii(metric::RADIUS_LG)
             .shadow(p.raised_shadow)
             .show(|f| {
@@ -255,8 +329,6 @@ pub fn checkpoints(
             .gap(8.0)
             .padding(12.0)
             .bg(p.composer_fill)
-            .border(p.warning.with_alpha(80))
-            .border_width(1.0)
             .corner_radii(metric::RADIUS_LG)
             .shadow(p.raised_shadow)
             .show(|f| {
@@ -288,8 +360,8 @@ pub fn checkpoints(
                         .height(30.0)
                         .style(
                             Style::new()
-                                .with_bg(p.layer1)
-                                .with_border(p.border_muted)
+                                .with_bg(p.field_fill)
+                                .with_border_width(0.)
                                 .with_padding(6.0),
                         )
                         .flex(1.0)
@@ -345,8 +417,6 @@ fn option_row(
         } else {
             Color::TRANSPARENT
         })
-        .border(if selected { p.accent } else { p.border_muted })
-        .border_width(1.0)
         .style(
             Style::new()
                 .with_bg_hover(p.hover)
@@ -393,102 +463,253 @@ pub fn modals(
             .iter()
             .find(|t| &t.id == id)
             .map_or(id.as_str(), |t| t.title.as_str());
-        let p = theme::palette(f);
-        let result = dialog(
-            f,
-            input,
-            "delete_confirmation",
-            "Delete session?",
-            DialogSize::new(460.0, 240.0),
-            state.icons,
-            |f| {
-                f.column()
-                    .cross(Align::Stretch)
-                    .padding_xy(18.0, 10.0)
-                    .gap(12.0)
-                    .show(|f| {
-                        f.text(title)
-                            .size(text::PROSE)
-                            .weight(560.0)
-                            .ellipsis()
-                            .show();
-                        f.text("Messages and drafts will be permanently deleted.")
-                            .size(text::UI)
-                            .color(p.muted)
-                            .max_width(390.0)
-                            .wrap(true)
-                            .show();
-                        f.row().align(Align::End).gap(8.0).show(|f| {
-                            if f.action("Cancel").height(30.0).show().clicked {
-                                actions.push(UserAction::CloseTopOverlay);
-                            }
-                            if f.action("Delete")
-                                .icon(state.icons.trash)
-                                .height(30.0)
-                                .style(
-                                    Style::new()
-                                        .with_fg(p.danger)
-                                        .with_bg(p.danger.with_alpha(24)),
-                                )
-                                .show()
-                                .clicked
-                            {
-                                actions.push(UserAction::ConfirmDelete);
-                            }
-                        });
-                    });
-            },
-        );
-        if matches!(result, Some((true, _))) {
-            actions.push(UserAction::CloseTopOverlay);
-        }
+        delete_confirmation(f, input, title, actions);
         return;
     }
+    if state.discover.modal() {
+        discover::show(state, f, input, actions);
+        return;
+    }
+    super::computer_use::detail(state, f, input, actions);
     if state.show_model_picker {
-        model_picker_modal(state, f, input, actions);
+        if state.is_local() {
+            local_provider::show(state, f, input, actions);
+        } else {
+            model_picker_modal(state, f, input, actions);
+        }
+    }
+    if state.session.mcp_panel.is_some() {
+        mcp::modal(state, f, input, actions);
     }
     if state.settings_open {
         settings_modal(state, f, input, actions);
     }
     if state.show_connection_panel {
-        connection_modal(state, f, input, actions);
+        connection::show(state, f, input, actions);
     }
     if state.show_plugins_drawer {
-        plugins_modal(state, f, input, actions);
+        plugins::modal(state, f, input, actions);
     }
-    palette(state, f, actions);
+    palette(state, f, input, actions);
 }
 
-fn dialog<R>(
+fn delete_confirmation(
+    f: &mut Frame<'_>,
+    input: &Input,
+    title: &str,
+    actions: &mut Vec<UserAction>,
+) {
+    use optics_app::ui::{TextSpan, key, mods};
+    let p = theme::palette(f);
+    let mut chars = title.trim().chars();
+    let mut name = chars
+        .by_ref()
+        .take(48)
+        .collect::<String>()
+        .replace(char::is_whitespace, " ");
+    if name.is_empty() {
+        name.push_str("Untitled thread");
+    } else if chars.next().is_some() {
+        name.push('…');
+    }
+    // An intrinsic height keeps the buttons below wrapped names at every text scale.
+    modal_surface(
+        f,
+        input,
+        "delete_confirmation",
+        DialogSize::new(368., 0.),
+        |f, width| {
+            f.column()
+                .padding(4.)
+                .gap(20.)
+                .cross(Align::Stretch)
+                .show(|f| {
+                    f.column().gap(8.).cross(Align::Stretch).show(|f| {
+                        f.text("Delete thread?")
+                            .size(text::H2)
+                            .weight(620.)
+                            .color(p.text)
+                            .show();
+                        f.rich_text(&[
+                            TextSpan::new(&format!("“{name}”"))
+                                .weight(550.)
+                                .color(p.text),
+                            TextSpan::new(
+                                " will be permanently deleted, including all messages and drafts.",
+                            ),
+                        ])
+                        .size(text::UI)
+                        .color(p.muted)
+                        .max_width((width - 8.).max(1.))
+                        .wrap(true)
+                        .show();
+                    });
+                    f.row().align(Align::End).gap(8.).show(|f| {
+                        let button = Style::new().with_padding(14.).with_border_width(0.);
+                        let cancel = f
+                            .action("Cancel")
+                            .id("cancel")
+                            .style(button.with_bg(p.layer2).with_bg_hover(p.layer3))
+                            .show();
+                        let delete = f
+                            .action("Delete")
+                            .id("confirm")
+                            .primary()
+                            .style(button.with_accent(p.danger))
+                            .show();
+                        if cancel.clicked {
+                            actions.push(UserAction::CloseTopOverlay);
+                        } else if delete.clicked {
+                            actions.push(UserAction::ConfirmDelete);
+                        }
+                        // Start on the safe action and keep keyboard focus inside the dialog.
+                        if !cancel.focused && !delete.focused {
+                            f.focus("cancel");
+                        }
+                        if input.pressed_keys().any(|event| event.key == key::TAB) {
+                            let back = input.mods() & mods::SHIFT != 0;
+                            if (back && cancel.focused) || (!back && delete.focused) {
+                                f.consume_key(key::TAB);
+                                f.focus(if back { "confirm" } else { "cancel" });
+                            }
+                        }
+                    });
+                });
+        },
+    );
+}
+
+pub(super) fn dialog<R>(
     f: &mut Frame<'_>,
     input: &Input,
     id: &str,
     title: &str,
     size: DialogSize,
-    icons: IconSet,
-    body: impl FnOnce(&mut Frame<'_>) -> R,
+    state: &mut AppState,
+    body: impl FnOnce(&mut Frame<'_>, &mut AppState) -> R,
 ) -> Option<(bool, R)> {
-    let scrim = theme::palette(f).scrim;
-    let displayed = Dialog::new(id, title)
-        .size(size)
-        .close_icon(icons.close)
-        .scrim_color(scrim)
-        .show(f, input.display_size(), body);
-    displayed.map(|(chrome, body)| (chrome.close_clicked, body))
+    let p = theme::palette(f);
+    modal_surface(f, input, id, size, |f, _| {
+        let mut close = false;
+        f.row().items_center().gap(8.).show(|f| {
+            f.text(title)
+                .size(18.)
+                .weight(620.)
+                .color(p.text)
+                .flex(1.)
+                .ellipsis()
+                .show();
+            close = f
+                .icon_action("close", state.icons.close)
+                .subtle()
+                .size(30., 30.)
+                .show()
+                .hint(&state.hints, "Close")
+                .clicked;
+        });
+        (close, body(f, state))
+    })
 }
 
-fn palette(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction>) {
+// Place the scrim immediately before its panel. Both must sit above the
+// workbench so background controls cannot receive a dismissal click.
+fn modal_scrim(viewport: Rect, bg: Color) -> PlaceOpts {
+    PlaceOpts {
+        band: Band::Modal,
+        interactive: true,
+        layout: LayoutOpts {
+            bg,
+            ..Default::default()
+        },
+        ..PlaceOpts::exact(viewport)
+    }
+}
+
+fn modal_surface<R>(
+    f: &mut Frame<'_>,
+    input: &Input,
+    id: &str,
+    size: DialogSize,
+    body: impl FnOnce(&mut Frame<'_>, f32) -> R,
+) -> Option<R> {
+    let p = theme::palette(f);
+    let (w, h) = input.display_size();
+    let viewport = Rect { x: 0., y: 0., w, h };
+    f.push_id(id);
+    f.place("scrim", &modal_scrim(viewport, p.scrim), |_| {});
+    let surface = PlaceOpts {
+        band: Band::Modal,
+        mode: PlaceMode::Centered,
+        bounds: viewport,
+        interactive: true,
+        layout: LayoutOpts {
+            width: size.width.min((w - 32.).max(160.)),
+            height: size.height.min((h - 32.).max(120.)),
+            gap: 10.,
+            padding: 16.0.into(),
+            cross: Align::Stretch,
+            bg: p.dialog_fill,
+            corner_radii: 18.0.into(),
+            shadow: p.overlay_shadow,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let padding = surface.layout.padding;
+    let content_width = surface.layout.width - padding.left - padding.right;
+    let result = f.place("surface", &surface, |f| body(f, content_width));
+    f.pop_id();
+    result
+}
+
+fn palette(state: &mut AppState, f: &mut Frame<'_>, input: &Input, actions: &mut Vec<UserAction>) {
     if !state.palette.open {
         return;
     }
+    let (w, h) = input.display_size();
+    let scrim = modal_scrim(Rect { x: 0., y: 0., w, h }, theme::palette(f).scrim);
+    let dismiss = f
+        .place("command_scrim", &scrim, |f| {
+            f.row()
+                .id_label("dismiss_commands", "Dismiss commands")
+                .style(
+                    Style::new()
+                        .with_bg_hover(Color::TRANSPARENT)
+                        .with_bg_pressed(Color::TRANSPARENT),
+                )
+                .width(w)
+                .height(h)
+                .show(|_| {})
+                .0
+                .clicked
+        })
+        .unwrap_or(false);
     let commands = reducer::palette_commands(state);
-    let icon = state.icons.command;
+    let icons = state.icons;
     let items: Vec<PaletteCommand> = commands
         .iter()
         .map(|cmd| {
-            if matches!(cmd, crate::state::ShellCommand::OpenThread { .. }) {
-                return PaletteCommand::new(cmd.label()).icon(state.icons.folder);
-            }
+            let icon = match cmd {
+                ShellCommand::NewThread => icons.compose,
+                ShellCommand::RefreshThreads => icons.refresh,
+                ShellCommand::ToggleSidebar => icons.sidebar,
+                ShellCommand::ToggleInspector | ShellCommand::SelectInspector(_) => icons.panel,
+                ShellCommand::OpenSettings => icons.settings,
+                ShellCommand::OpenModelPicker => icons.model,
+                ShellCommand::OpenConnection => icons.client,
+                ShellCommand::OpenProviderConnections => icons.plug,
+                ShellCommand::OpenExtensions => icons.extensions,
+                ShellCommand::OpenPlugins | ShellCommand::OpenMcp => icons.plug,
+                ShellCommand::ToggleFind => icons.search,
+                ShellCommand::CopyTranscript => icons.copy,
+                ShellCommand::ExportTranscript => icons.export,
+                ShellCommand::InterruptRound => icons.stop,
+                ShellCommand::CloseTab => icons.close,
+                ShellCommand::ReopenClosedTab => icons.history,
+                ShellCommand::CycleTheme | ShellCommand::SelectTheme(_) => icons.theme,
+                ShellCommand::SelectAccent(_) => icons.dot,
+                ShellCommand::OpenThread { .. } => icons.chat,
+            };
             let mut item = PaletteCommand::new(cmd.label()).icon(icon);
             if let Some(hint) = cmd.hint() {
                 item = item.hint(hint);
@@ -498,16 +719,18 @@ fn palette(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction
         .collect();
     let palette = CommandPalette::new("command_palette")
         .label("Command palette")
-        .placeholder("Search sessions and commands…")
+        .placeholder("Search threads and commands…")
         .empty_text("No matching commands")
-        .width(520.0)
-        .max_height(360.0);
-    let palette_state = &mut state.palette;
-    let result = palette.show(f, &items, &mut palette_state.open, &mut palette_state.query);
-    if result.activated >= 0
-        && let Some(cmd) = commands.get(result.activated as usize)
+        .width(520_f32.min((w - 32.).max(160.)))
+        .max_height(380_f32.min((h * 0.8).max(140.)));
+    let mut open = state.palette.open;
+    let result = palette.show(f, &items, &mut open, &mut state.palette.query);
+    if let Ok(index) = usize::try_from(result.activated)
+        && let Some(command) = commands.into_iter().nth(index)
     {
-        actions.push(UserAction::RunCommand(cmd.clone()));
+        actions.push(UserAction::RunCommand(command));
+    } else if dismiss || !result.open {
+        actions.push(UserAction::CloseTopOverlay);
     }
 }
 
@@ -527,8 +750,8 @@ fn model_picker_modal(
         "model_picker_modal",
         "Model",
         DialogSize::LARGE,
-        icons,
-        |f| {
+        state,
+        |f, state| {
             let p = theme::palette(f);
             f.row().items_center().gap(6.0).show(|f| {
                 f.row()
@@ -537,9 +760,7 @@ fn model_picker_modal(
                     .items_center()
                     .gap(6.0)
                     .padding_xy(8.0, 0.0)
-                    .bg(p.layer1)
-                    .border(p.border_muted)
-                    .border_width(1.0)
+                    .bg(p.field_fill)
                     .corner_radii(metric::RADIUS)
                     .show(|f| {
                         f.push_style(Style::new().with_fg(p.icon_muted));
@@ -557,11 +778,26 @@ fn model_picker_modal(
                             .flex(1.0)
                             .show();
                     });
+                if state.active_kind() == Some(crate::state::ActiveBackendKind::LocalDaemon)
+                    && super::connections::icon_button(
+                        f,
+                        "Manage provider connections",
+                        icons.plug,
+                        &p,
+                        false,
+                    )
+                    .hint(&state.hints, "Manage provider connections")
+                    .clicked
+                {
+                    actions.push(UserAction::Discover(
+                        crate::state::discover::DiscoverAction::Connections,
+                    ));
+                }
                 if f.icon_action("model_refresh", icons.refresh)
-                    .tooltip("Refresh models")
                     .subtle()
                     .size(30.0, metric::ROW)
                     .show()
+                    .hint(&state.hints, "Refresh models")
                     .clicked
                 {
                     actions.push(UserAction::RefreshProviderModels);
@@ -582,7 +818,14 @@ fn model_picker_modal(
             f.scroll_area("model_list_scroll").flex(1.0).show(|f| {
                 f.column().cross(Align::Stretch).gap(2.0).show(|f| {
                     if filtered.is_empty() {
-                        f.text("No models match. Open a session to load the provider catalog.")
+                        let message = if !models.is_empty() {
+                            "No matching models. Try a different search."
+                        } else if state.session.thread_id.is_none() {
+                            "Open a thread to load its provider catalog."
+                        } else {
+                            "No models available. Refresh the catalog or check your connection."
+                        };
+                        f.text(message)
                             .size(text::UI)
                             .color(p.muted)
                             .wrap(true)
@@ -663,15 +906,18 @@ fn model_picker_modal(
                                         }
                                     });
                                 f.icon_action("model_favorite", icons.star)
-                                    .tooltip(if opt.favorite {
-                                        "Remove favorite"
-                                    } else {
-                                        "Favorite"
-                                    })
                                     .active(opt.favorite)
                                     .subtle()
                                     .size(24.0, 24.0)
                                     .show()
+                                    .hint(
+                                        &state.hints,
+                                        if opt.favorite {
+                                            "Remove favorite"
+                                        } else {
+                                            "Favorite"
+                                        },
+                                    )
                                     .clicked
                             });
                         if fav_clicked {
@@ -709,18 +955,15 @@ fn settings_modal(
         "settings_modal",
         "Settings",
         DialogSize::XLARGE,
-        icons,
-        |f| {
+        state,
+        |f, state| {
             let p = theme::palette(f);
             f.row().flex(1.0).cross(Align::Stretch).gap(14.0).show(|f| {
                 // Left navigation
                 f.column()
                     .width(156.0)
                     .cross(Align::Stretch)
-                    .gap(2.0)
-                    .border(p.border_muted)
-                    .border_width(1.0)
-                    .border_edges(BorderEdges::RIGHT)
+                    .gap(4.0)
                     .padding(Insets::trbl(0.0, 10.0, 0.0, 0.0))
                     .show(|f| {
                         for tab in SettingsTab::ALL {
@@ -762,14 +1005,13 @@ fn settings_modal(
                                 .weight(600.0)
                                 .color(p.text)
                                 .show();
-                            f.row().height(1.0).bg(p.border_muted).show(|_| {});
                             match current_tab {
                                 SettingsTab::Appearance => settings_appearance(state, f, actions),
                                 SettingsTab::General => settings_general(state, f, actions),
                                 SettingsTab::Providers => {
                                     settings_providers(state, f, actions, icons)
                                 }
-                                SettingsTab::Plugins => settings_plugins(state, f, actions, icons),
+                                SettingsTab::Plugins => plugins::settings(state, f, actions),
                                 SettingsTab::Shortcuts => settings_shortcuts(f),
                                 SettingsTab::About => settings_about(state, f),
                             }
@@ -851,8 +1093,6 @@ fn settings_appearance(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<Us
                     .items_center()
                     .corner_radii(metric::RADIUS)
                     .bg(if active { p.layer2 } else { Color::TRANSPARENT })
-                    .border(if active { p.accent } else { p.border_muted })
-                    .border_width(1.0)
                     .style(
                         Style::new()
                             .with_bg_hover(p.hover)
@@ -879,7 +1119,7 @@ fn settings_appearance(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<Us
     });
 
     let mut scale = state.text_scale;
-    let opts = optics_ui::SliderOpts {
+    let opts = optics_app::ui::SliderOpts {
         step: 0.05,
         ..Default::default()
     };
@@ -932,9 +1172,10 @@ fn accent_id(accent: AccentChoice) -> &'static str {
 fn settings_general(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction>) {
     let p = theme::palette(f);
     let icons = state.icons;
-    let workspace = state.workspace_path.display().to_string();
+    let remote = state.active_kind() == Some(crate::state::ActiveBackendKind::Remote);
+    let workspace = state.default_workspace().display().to_string();
     f.column().cross(Align::Stretch).gap(6.0).show(|f| {
-        f.text("Workspace")
+        f.text("Default workspace")
             .size(text::UI)
             .weight(530.0)
             .color(p.text)
@@ -942,28 +1183,30 @@ fn settings_general(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<U
         f.column()
             .cross(Align::Stretch)
             .padding(8.0)
-            .bg(p.layer1)
-            .border(p.border_muted)
-            .border_width(1.0)
+            .bg(p.field_fill)
             .corner_radii(metric::RADIUS)
             .show(|f| {
-                f.text(&workspace)
-                    .family(FontFamily::Mono)
-                    .size(text::SMALL)
-                    .color(p.muted)
-                    .wrap(true)
-                    .show();
+                f.text(if workspace.is_empty() {
+                    "Select a server folder below the editor."
+                } else {
+                    &workspace
+                })
+                .family(FontFamily::Mono)
+                .size(text::SMALL)
+                .color(p.muted)
+                .wrap(true)
+                .show();
             });
         f.row().gap(6.0).show(|f| {
-            if f.action("Choose folder…")
-                .id("general_choose_folder")
-                .icon(icons.folder)
-                .subtle()
-                .height(metric::ROW)
-                .show()
-                .clicked
-                && let Some(uri) = optics_window::pick_folder(Some("Select Nuo Workspace"))
-                && let Some(path) = optics_window::file_uri_to_path(&uri)
+            if !remote
+                && f.action("Choose folder…")
+                    .id("general_choose_folder")
+                    .icon(icons.folder)
+                    .subtle()
+                    .height(metric::ROW)
+                    .show()
+                    .clicked
+                && let Some(path) = super::dialogs::choose_workspace(&mut state.toasts)
             {
                 actions.push(UserAction::SetWorkspace(path));
             }
@@ -989,8 +1232,6 @@ fn settings_general(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<U
             }
         });
     });
-
-    f.row().height(1.0).bg(p.border_muted).show(|_| {});
 
     f.column().cross(Align::Stretch).gap(6.0).show(|f| {
         f.text("Storage")
@@ -1041,11 +1282,11 @@ fn settings_general(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<U
         }
     });
 
-    f.row().height(1.0).bg(p.border_muted).show(|_| {});
-    let role_label = state
-        .selected_role
-        .clone()
-        .unwrap_or_else(|| "Plain (default)".to_string());
+    let role_label = if state.is_local() {
+        "Nuo · Chat"
+    } else {
+        state.selected_role.as_deref().unwrap_or("Server default")
+    };
     f.row().items_center().gap(10.0).show(|f| {
         f.column().flex(1.0).show(|f| {
             f.text("Default agent")
@@ -1053,12 +1294,12 @@ fn settings_general(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<U
                 .weight(530.0)
                 .color(p.text)
                 .show();
-            f.text("Agent assigned when a new session starts.")
+            f.text("Agent assigned when a new thread starts.")
                 .size(text::SMALL)
                 .color(p.muted)
                 .show();
         });
-        f.text(&role_label).size(text::SMALL).color(p.muted).show();
+        f.text(role_label).size(text::SMALL).color(p.muted).show();
     });
 }
 
@@ -1069,6 +1310,67 @@ fn settings_providers(
     icons: IconSet,
 ) {
     let p = theme::palette(f);
+    if state.is_local() {
+        f.text("Standalone provider")
+            .size(text::UI)
+            .weight(550.)
+            .color(p.text)
+            .show();
+        f.text(state.local_model().unwrap_or("No model configured"))
+            .size(text::UI)
+            .color(p.muted)
+            .wrap(true)
+            .show();
+        if f.action(if state.local_model().is_some() {
+            "Change provider"
+        } else {
+            "Connect provider"
+        })
+        .icon(icons.plug)
+        .height(metric::ROW)
+        .show()
+        .clicked
+        {
+            actions.push(UserAction::OpenModelPicker);
+        }
+        return;
+    }
+    if state.active_kind() == Some(crate::state::ActiveBackendKind::LocalDaemon) {
+        use crate::state::discover::{DiscoverAction, DiscoverFilter};
+        f.text("Each connection has its own name and credentials. You can use the same provider more than once.")
+            .size(text::UI)
+            .color(p.muted)
+            .wrap(true)
+            .show();
+        if f.action("Manage connections")
+            .icon(icons.plug)
+            .height(metric::ROW)
+            .show()
+            .clicked
+        {
+            actions.push(UserAction::Discover(DiscoverAction::Connections));
+        }
+        if f.action("Browse providers")
+            .icon(icons.extensions)
+            .height(metric::ROW)
+            .show()
+            .clicked
+        {
+            actions.push(UserAction::Discover(DiscoverAction::Open(
+                DiscoverFilter::Providers,
+            )));
+        }
+        if state.session.thread_id.is_some()
+            && f.action("Switch thread model")
+                .icon(icons.model)
+                .height(metric::ROW)
+                .show()
+                .clicked
+        {
+            actions.push(UserAction::OpenModelPicker);
+        }
+        return;
+    }
     f.row().items_center().gap(6.0).show(|f| {
         f.text("Connections")
             .size(text::UI)
@@ -1104,9 +1406,7 @@ fn settings_providers(
                 .cross(Align::Stretch)
                 .gap(3.0)
                 .padding(10.0)
-                .bg(p.layer1)
-                .border(p.border_muted)
-                .border_width(1.0)
+                .bg(p.field_fill)
                 .corner_radii(metric::RADIUS)
                 .show(|f| {
                     f.row().items_center().gap(6.0).show(|f| {
@@ -1119,10 +1419,14 @@ fn settings_providers(
                             f.text("default").size(text::MICRO).color(p.accent).show();
                         }
                         super::flex_spacer(f);
-                        f.text(if row.key_ready { "key ready" } else { "no key" })
-                            .size(text::MICRO)
-                            .color(if row.key_ready { p.success } else { p.warning })
-                            .show();
+                        f.text(if row.key_ready {
+                            "Ready"
+                        } else {
+                            "Needs setup"
+                        })
+                        .size(text::MICRO)
+                        .color(if row.key_ready { p.success } else { p.warning })
+                        .show();
                     });
                     if !row.base_url.is_empty() {
                         f.text(&row.base_url)
@@ -1140,14 +1444,13 @@ fn settings_providers(
             f.pop_id();
         }
     } else {
-        f.text("Open a session to load the provider picker snapshot.")
+        f.text("Open a thread to load the provider picker snapshot.")
             .size(text::SMALL)
             .color(p.muted)
             .wrap(true)
             .show();
     }
     if !state.session.available_models.is_empty() {
-        f.row().height(1.0).bg(p.border_muted).show(|_| {});
         f.text("Models")
             .size(text::UI)
             .weight(530.0)
@@ -1164,11 +1467,11 @@ fn settings_providers(
                     .flex(1.0)
                     .show();
                 if f.icon_action("settings_star_model", icons.star)
-                    .tooltip(if model.favorite { "Unstar" } else { "Star" })
                     .active(model.favorite)
                     .subtle()
                     .size(24.0, 24.0)
                     .show()
+                    .hint(&state.hints, if model.favorite { "Unstar" } else { "Star" })
                     .clicked
                 {
                     actions.push(UserAction::ToggleFavorite(model.model.clone()));
@@ -1179,91 +1482,19 @@ fn settings_providers(
     }
 }
 
-fn settings_plugins(
-    state: &AppState,
-    f: &mut Frame<'_>,
-    actions: &mut Vec<UserAction>,
-    icons: IconSet,
-) {
-    let p = theme::palette(f);
-    let local = &state.desktop_plugins;
-    f.text(&format!("Desktop plugins ({})", local.active.len()))
-        .size(text::UI)
-        .weight(530.0)
-        .color(p.text)
-        .show();
-    f.text("Local display settings load at startup. Restart Desktop after changes.")
-        .size(text::SMALL)
-        .color(p.muted)
-        .wrap(true)
-        .show();
-    for row in local.extensions.describe(
-        crate::platform::plugins::EXTENSION_HOST,
-        state
-            .session
-            .tool_display
-            .values()
-            .filter_map(|s| s.ui.as_ref()),
-    ) {
-        f.text(&row)
-            .size(text::SMALL)
-            .color(p.text)
-            .wrap(true)
-            .show();
-    }
-    for id in &local.active {
-        f.text(id).size(text::SMALL).color(p.text).show();
-    }
-    for message in &local.diagnostics {
-        f.text(message)
-            .size(text::SMALL)
-            .color(p.warning)
-            .wrap(true)
-            .show();
-    }
-    f.row().items_center().gap(6.0).show(|f| {
-        f.text(&format!("Server plugins ({})", state.server_plugins.len()))
-            .size(text::UI)
-            .weight(530.0)
-            .color(p.text)
-            .show();
-        super::flex_spacer(f);
-        if f.action("Refresh")
-            .id("settings_refresh_plugins")
-            .icon(icons.refresh)
-            .subtle()
-            .height(metric::ROW)
-            .show()
-            .clicked
-        {
-            actions.push(UserAction::RefreshPlugins);
-        }
-        if f.action("Manage…")
-            .id("settings_manage_plugins")
-            .icon(icons.plug)
-            .subtle()
-            .height(metric::ROW)
-            .show()
-            .clicked
-        {
-            actions.push(UserAction::TogglePluginsDrawer);
-        }
-    });
-    plugin_rows(&state.server_plugins, "", f, actions);
-}
-
 fn settings_shortcuts(f: &mut Frame<'_>) {
     let p = theme::palette(f);
     let rows = [
         ("Ctrl+K", "Command palette"),
-        ("Ctrl+N", "New session"),
+        ("Ctrl+N", "New thread"),
         ("Ctrl+B", "Toggle sidebar"),
         ("Ctrl+Alt+B", "Toggle inspector"),
         ("Ctrl+,", "Settings"),
         ("Ctrl+M", "Switch model"),
-        ("Ctrl+F", "Find in session"),
-        ("Ctrl+W", "Close current tab"),
-        ("Ctrl+Shift+T", "Reopen closed tab"),
+        ("Ctrl+Shift+X", "Extension marketplace"),
+        ("Ctrl+F", "Find in thread"),
+        ("Ctrl+W", "Close current thread"),
+        ("Ctrl+Shift+T", "Reopen closed thread"),
         ("Ctrl+Enter", "Send or queue follow-up"),
         ("Esc", "Close palette, dialog, or find bar"),
     ];
@@ -1274,8 +1505,6 @@ fn settings_shortcuts(f: &mut Frame<'_>) {
                 .padding_xy(6.0, 0.0)
                 .items_center()
                 .bg(p.layer2)
-                .border(p.border_muted)
-                .border_width(1.0)
                 .corner_radii(4.0)
                 .show(|f| {
                     f.text(chord)
@@ -1293,8 +1522,8 @@ fn settings_about(state: &AppState, f: &mut Frame<'_>) {
     let p = theme::palette(f);
     let info = [
         ("Nuo Desktop", env!("CARGO_PKG_VERSION").to_string()),
-        ("Optics UI", optics_ui::version().to_string()),
-        ("Optics window", optics_window::version().to_string()),
+        ("Optics UI", optics_app::ui::version().to_string()),
+        ("Optics window", optics_app::window::version().to_string()),
         (
             "Backend",
             match &state.connection {
@@ -1323,727 +1552,14 @@ fn settings_about(state: &AppState, f: &mut Frame<'_>) {
                 .show();
         });
     }
-    f.row().height(1.0).bg(p.border_muted).show(|_| {});
-    f.text("Built on nuo-lib Wire 50 and the optics native GPU UI stack. The interface speaks only the Wire protocol over IPC or WebSocket or the embedded local runtime.")
+    f.text("Standalone runs Nuo on this device. Client connects to a Nuo server over a socket or WebSocket.")
         .size(text::SMALL)
         .color(p.muted)
         .wrap(true)
         .show();
 }
 
-fn matches_extension(
-    query: &str,
-    id: &str,
-    name: &str,
-    description: Option<&str>,
-    keywords: &[String],
-) -> bool {
-    [id, name, description.unwrap_or_default()]
-        .into_iter()
-        .chain(keywords.iter().map(String::as_str))
-        .any(|field| field.to_lowercase().contains(query))
-}
-
-#[cfg(test)]
-#[test]
-fn extensions_are_searchable_by_purpose() {
-    assert!(matches_extension(
-        "public",
-        "web",
-        "Web",
-        Some("Read Public pages"),
-        &[]
-    ));
-    assert!(matches_extension(
-        "search",
-        "web",
-        "Web",
-        None,
-        &["Search".into()]
-    ));
-    assert!(!matches_extension("shell", "web", "Web", None, &[]));
-}
-
-fn plugin_rows(
-    plugins: &[PluginSummary],
-    query: &str,
-    f: &mut Frame<'_>,
-    actions: &mut Vec<UserAction>,
-) {
-    let p = theme::palette(f);
-    let q = query.trim().to_lowercase();
-    let filtered: Vec<&PluginSummary> = plugins
-        .iter()
-        .filter(|p| {
-            matches_extension(&q, &p.id, &p.name, p.description.as_deref(), &p.keywords)
-                || p.runtime.to_lowercase().contains(&q)
-        })
-        .collect();
-    if filtered.is_empty() {
-        let message = if plugins.is_empty() {
-            "No plugins reported by the active backend."
-        } else {
-            "No plugins match this search."
-        };
-        f.text(message)
-            .size(text::SMALL)
-            .color(p.muted)
-            .wrap(true)
-            .show();
-        return;
-    }
-    for (idx, plugin) in filtered.iter().enumerate() {
-        f.push_id_int(idx as i64);
-        f.column()
-            .cross(Align::Stretch)
-            .gap(2.0)
-            .padding_xy(8.0, 6.0)
-            .bg(p.layer1)
-            .border(p.border_muted)
-            .border_width(1.0)
-            .corner_radii(metric::RADIUS)
-            .show(|f| {
-                f.row().items_center().gap(6.0).show(|f| {
-                    let label = format!("{}  {}", plugin.name, plugin.id);
-                    f.text(&label)
-                        .size(text::UI)
-                        .weight(530.0)
-                        .color(p.text)
-                        .ellipsis()
-                        .flex(1.0)
-                        .show();
-                    let tone = match plugin.admission {
-                        PluginAdmission::Trusted => p.success,
-                        PluginAdmission::NotRequired => p.faint,
-                        PluginAdmission::Pending
-                        | PluginAdmission::Expired
-                        | PluginAdmission::DigestChanged => p.warning,
-                        PluginAdmission::Revoked | PluginAdmission::Invalid => p.danger,
-                    };
-                    f.text(plugin.admission.as_str())
-                        .size(text::MICRO)
-                        .color(tone)
-                        .show();
-                });
-                if let Some(description) = &plugin.description {
-                    f.text(description)
-                        .size(text::SMALL)
-                        .color(p.muted)
-                        .wrap(true)
-                        .show();
-                }
-                let mut info = format!("{:?} · {}", plugin.kind, plugin.runtime);
-                if let Some(version) = &plugin.version {
-                    info.push_str(&format!(" · {version}"));
-                }
-                f.text(&info).size(text::MICRO).color(p.faint).show();
-                f.row().gap(4.0).show(|f| {
-                    if matches!(
-                        plugin.admission,
-                        PluginAdmission::Pending
-                            | PluginAdmission::DigestChanged
-                            | PluginAdmission::Revoked
-                            | PluginAdmission::Expired
-                    ) && f
-                        .action("Approve")
-                        .id("plugin_approve")
-                        .primary()
-                        .height(24.0)
-                        .show()
-                        .clicked
-                    {
-                        actions.push(UserAction::ApprovePlugin {
-                            kind: plugin.kind,
-                            id: plugin.id.clone(),
-                        });
-                    }
-                    if plugin.admission == PluginAdmission::Trusted
-                        && f.action("Revoke")
-                            .id("plugin_revoke")
-                            .subtle()
-                            .height(24.0)
-                            .show()
-                            .clicked
-                    {
-                        actions.push(UserAction::RevokePlugin {
-                            kind: plugin.kind,
-                            id: plugin.id.clone(),
-                        });
-                    }
-                    if f.action("Uninstall")
-                        .id("plugin_uninstall")
-                        .subtle()
-                        .height(24.0)
-                        .show()
-                        .clicked
-                    {
-                        actions.push(UserAction::UninstallPlugin {
-                            kind: plugin.kind,
-                            id: plugin.id.clone(),
-                        });
-                    }
-                });
-            });
-        f.pop_id();
-    }
-}
-
-fn connection_modal(
-    state: &mut AppState,
-    f: &mut Frame<'_>,
-    input: &Input,
-    actions: &mut Vec<UserAction>,
-) {
-    let icons = state.icons;
-    let profiles = state.profiles.clone();
-    let out = dialog(
-        f,
-        input,
-        "connection_modal",
-        "Connections",
-        DialogSize::LARGE,
-        icons,
-        |f| {
-            let p = theme::palette(f);
-            f.row().items_center().gap(6.0).show(|f| {
-                if f.action("Local")
-                    .id("conn_local")
-                    .primary()
-                    .height(metric::ROW)
-                    .show()
-                    .clicked
-                {
-                    actions.push(UserAction::SwitchLocal);
-                }
-                if f.action("Local daemon")
-                    .id("conn_local_daemon")
-                    .height(metric::ROW)
-                    .show()
-                    .clicked
-                {
-                    actions.push(UserAction::SwitchLocalDaemon);
-                }
-                if f.action("Disconnect")
-                    .id("conn_disconnect")
-                    .subtle()
-                    .height(metric::ROW)
-                    .show()
-                    .clicked
-                {
-                    actions.push(UserAction::Disconnect);
-                }
-                super::flex_spacer(f);
-                let status = match &state.connection {
-                    ConnectionState::Ready { kind, endpoint } => {
-                        format!("{} · {endpoint}", kind.label())
-                    }
-                    ConnectionState::Connecting { label } => label.clone(),
-                    ConnectionState::Disconnected => "Disconnected".to_string(),
-                    ConnectionState::Error(err) => format!("Error · {err}"),
-                };
-                f.text(&status)
-                    .size(text::SMALL)
-                    .color(match &state.connection {
-                        ConnectionState::Error(_) => p.danger,
-                        ConnectionState::Ready { .. } => p.success,
-                        _ => p.muted,
-                    })
-                    .ellipsis()
-                    .max_width(220.0)
-                    .show();
-            });
-            f.row().height(1.0).bg(p.border_muted).show(|_| {});
-            f.scroll_area("connection_scroll").flex(1.0).show(|f| {
-                f.column().cross(Align::Stretch).gap(10.0).show(|f| {
-                    f.column().cross(Align::Stretch).gap(6.0).show(|f| {
-                        f.text("Remote server")
-                            .size(text::UI)
-                            .weight(530.0)
-                            .color(p.text)
-                            .show();
-                        f.field("remote_name", &mut state.remote_name_buf)
-                            .placeholder("Profile name")
-                            .height(30.0)
-                            .style(
-                                Style::new()
-                                    .with_bg(p.layer1)
-                                    .with_border(p.border_muted)
-                                    .with_padding(6.0),
-                            )
-                            .show();
-                        f.field("remote_url", &mut state.remote_url_buf)
-                            .placeholder("ws://host:9800 or wss://…")
-                            .height(30.0)
-                            .style(
-                                Style::new()
-                                    .with_bg(p.layer1)
-                                    .with_border(p.border_muted)
-                                    .with_padding(6.0),
-                            )
-                            .show();
-                        f.field("remote_token", &mut state.remote_token_buf)
-                            .password(true)
-                            .placeholder("Bearer token (optional)")
-                            .height(30.0)
-                            .style(
-                                Style::new()
-                                    .with_bg(p.layer1)
-                                    .with_border(p.border_muted)
-                                    .with_padding(6.0),
-                            )
-                            .show();
-                        f.row().gap(6.0).show(|f| {
-                            if f.action("Connect")
-                                .id("conn_connect_remote")
-                                .primary()
-                                .height(metric::ROW)
-                                .show()
-                                .clicked
-                            {
-                                let url = state.remote_url_buf.as_str().into_owned();
-                                let token = state.remote_token_buf.as_str().into_owned();
-                                actions.push(UserAction::SwitchRemote {
-                                    url,
-                                    token: if token.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(token)
-                                    },
-                                });
-                            }
-                            if f.action("Save profile")
-                                .id("conn_save_profile")
-                                .subtle()
-                                .height(metric::ROW)
-                                .show()
-                                .clicked
-                            {
-                                let name = state.remote_name_buf.as_str().into_owned();
-                                let url = state.remote_url_buf.as_str().into_owned();
-                                let token = state.remote_token_buf.as_str().into_owned();
-                                actions.push(UserAction::SaveRemoteProfile {
-                                    name,
-                                    url,
-                                    token: if token.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(token)
-                                    },
-                                });
-                            }
-                        });
-                    });
-                    f.row().height(1.0).bg(p.border_muted).show(|_| {});
-                    f.text("Saved profiles")
-                        .size(text::UI)
-                        .weight(530.0)
-                        .color(p.text)
-                        .show();
-                    if profiles.is_empty() {
-                        f.text("No saved profiles yet.")
-                            .size(text::SMALL)
-                            .color(p.muted)
-                            .show();
-                    }
-                    for (idx, profile) in profiles.iter().enumerate() {
-                        f.push_id_int(idx as i64);
-                        profile_row(f, &p, profile, actions);
-                        f.pop_id();
-                    }
-                });
-            });
-        },
-    );
-    if let Some((close_clicked, _)) = out
-        && close_clicked
-    {
-        actions.push(UserAction::ToggleConnectionPanel);
-    }
-}
-
-fn profile_row(
-    f: &mut Frame<'_>,
-    p: &Palette,
-    profile: &RemoteProfile,
-    actions: &mut Vec<UserAction>,
-) {
-    f.row()
-        .items_center()
-        .gap(6.0)
-        .padding_xy(8.0, 5.0)
-        .bg(p.layer1)
-        .border(p.border_muted)
-        .border_width(1.0)
-        .corner_radii(metric::RADIUS)
-        .show(|f| {
-            f.column().flex(1.0).gap(1.0).show(|f| {
-                f.text(&profile.name)
-                    .size(text::UI)
-                    .weight(530.0)
-                    .color(p.text)
-                    .show();
-                f.text(&profile.url)
-                    .family(FontFamily::Mono)
-                    .size(text::MICRO)
-                    .color(p.faint)
-                    .ellipsis()
-                    .show();
-            });
-            if f.action("Connect")
-                .id("profile_connect")
-                .subtle()
-                .height(24.0)
-                .show()
-                .clicked
-            {
-                actions.push(UserAction::SwitchRemote {
-                    url: profile.url.clone(),
-                    token: profile.token.clone(),
-                });
-            }
-            if f.action("Delete")
-                .id("profile_delete")
-                .subtle()
-                .height(24.0)
-                .show()
-                .clicked
-            {
-                actions.push(UserAction::DeleteRemoteProfile(profile.name.clone()));
-            }
-        });
-}
-
-fn plugins_modal(
-    state: &mut AppState,
-    f: &mut Frame<'_>,
-    input: &Input,
-    actions: &mut Vec<UserAction>,
-) {
-    let icons = state.icons;
-    let out = dialog(
-        f,
-        input,
-        "plugins_modal",
-        "Server plugins",
-        DialogSize::XLARGE,
-        icons,
-        |f| {
-            let p = theme::palette(f);
-            f.row().items_center().gap(6.0).show(|f| {
-                f.row()
-                    .height(34.0)
-                    .flex(1.0)
-                    .items_center()
-                    .gap(6.0)
-                    .padding_xy(8.0, 0.0)
-                    .bg(p.layer1)
-                    .border(p.border_muted)
-                    .border_width(1.0)
-                    .corner_radii(metric::RADIUS)
-                    .show(|f| {
-                        f.push_style(Style::new().with_fg(p.icon_muted));
-                        f.icon(icons.search, 14.0);
-                        f.pop_style();
-                        f.field("plugin_search", &mut state.plugin_search_buf)
-                            .placeholder("Search server plugins…")
-                            .height(28.0)
-                            .style(
-                                Style::new()
-                                    .with_bg(Color::TRANSPARENT)
-                                    .with_border_width(0.0)
-                                    .with_padding(0.0),
-                            )
-                            .flex(1.0)
-                            .show();
-                    });
-                if state.active_kind() == Some(crate::state::ActiveBackendKind::LocalDaemon)
-                    && f.action("Install folder…")
-                        .id("plugins_install")
-                        .icon(icons.folder)
-                        .subtle()
-                        .height(metric::ROW)
-                        .show()
-                        .clicked
-                    && let Some(uri) =
-                        optics_window::pick_folder(Some("Select server plugin directory"))
-                    && let Some(path) = optics_window::file_uri_to_path(&uri)
-                {
-                    actions.push(UserAction::InstallPlugin { source: path });
-                }
-            });
-            f.row().items_center().gap(4.0).show(|f| {
-                if f.action("Refresh")
-                    .id("plugins_refresh_actions")
-                    .subtle()
-                    .height(24.0)
-                    .show()
-                    .clicked
-                {
-                    actions.push(UserAction::RefreshPlugins);
-                }
-                if state.active_kind() == Some(crate::state::ActiveBackendKind::LocalDaemon) {
-                    for (label, kind) in [
-                        ("Reload providers", PluginKind::Provider),
-                        ("Reload tools", PluginKind::Tool),
-                        ("Reload agents", PluginKind::Agent),
-                    ] {
-                        if f.action(label)
-                            .id(match kind {
-                                PluginKind::Provider => "plugins_reload_providers",
-                                PluginKind::Tool => "plugins_reload_tools",
-                                _ => "plugins_reload_roles",
-                            })
-                            .subtle()
-                            .height(24.0)
-                            .show()
-                            .clicked
-                        {
-                            actions.push(UserAction::ReloadPlugins(kind));
-                        }
-                    }
-                }
-                if state.server_plugins_loading {
-                    f.text("loading…").size(text::MICRO).color(p.accent).show();
-                }
-            });
-            f.row().height(1.0).bg(p.border_muted).show(|_| {});
-            let query = state.plugin_search_buf.as_str().trim().to_lowercase();
-            let plugins = state.server_plugins.clone();
-            f.scroll_area("plugins_scroll").flex(1.0).show(|f| {
-                f.column().cross(Align::Stretch).gap(4.0).show(|f| {
-                    use nuo_protocol::plugin::bundle::Operation;
-                    if state.active_kind() == Some(crate::state::ActiveBackendKind::LocalDaemon) {
-                        super::workflows::workflow_management(f, state, actions);
-                    }
-                    if let Some(view) = &state.extension_result {
-                        super::view_renderer::render(
-                            f,
-                            "plugin-result",
-                            view,
-                            super::view_renderer::ViewContext {
-                                state: &state.session.ui_view_state,
-                                plugins: &state.desktop_plugins,
-                            },
-                            560.0,
-                            actions,
-                        );
-                    }
-                    for revision in &state.distributions {
-                        let m = &revision.metadata;
-                        let contract = &revision.contract;
-                        if !matches_extension(
-                            &query,
-                            &m.id,
-                            &m.name,
-                            Some(&m.description),
-                            &m.details.keywords,
-                        ) && !contract.provides.groups().into_iter().any(|(group, ids)| {
-                            !ids.is_empty()
-                                && (group.contains(&query)
-                                    || ids.iter().any(|id| id.contains(&query)))
-                        }) {
-                            continue;
-                        }
-                        f.text(&format!(
-                            "{} · {} · {}",
-                            m.name,
-                            m.version,
-                            revision.digest.chars().take(12).collect::<String>()
-                        ))
-                        .size(text::UI)
-                        .color(p.text)
-                        .show();
-                        f.text(&m.description)
-                            .size(text::SMALL)
-                            .color(p.muted)
-                            .wrap(true)
-                            .show();
-                        for (label, ids) in [
-                            ("Requires tools", &contract.dependencies.tools),
-                            ("Requires agents", &contract.dependencies.agents),
-                        ] {
-                            if !ids.is_empty() {
-                                f.text(&format!("{label} · {}", ids.join(", ")))
-                                    .size(text::SMALL)
-                                    .color(p.muted)
-                                    .wrap(true)
-                                    .show();
-                            }
-                        }
-                        for (group, ids) in contract.provides.groups() {
-                            for id in ids {
-                                let key = format!("{group}/{id}");
-                                if let Some(request) = contract.permissions.get(&key) {
-                                    f.text(&format!("{key} · {request}"))
-                                        .size(text::SMALL)
-                                        .color(p.muted)
-                                        .wrap(true)
-                                        .show();
-                                }
-                                let owner = nuo_protocol::extension_contract::MemberOrigin {
-                                    extension: m.id.clone(),
-                                    revision: revision.digest.clone(),
-                                    member: id.clone(),
-                                };
-                                let runtime = owner.runtime_id();
-                                let active = if group == "workflows" {
-                                    state
-                                        .revisions
-                                        .iter()
-                                        .any(|r| r.manifest.origin.as_ref() == Some(&owner))
-                                } else {
-                                    plugins.iter().any(|p| {
-                                        p.id == runtime
-                                            && p.kind.heading().eq_ignore_ascii_case(group)
-                                    })
-                                };
-                                if active {
-                                    f.text(&format!("Installed · {key}"))
-                                        .size(text::SMALL)
-                                        .color(p.muted)
-                                        .show();
-                                    continue;
-                                }
-                                if f.action(&format!("Activate {key}"))
-                                    .id(&format!("activate-{}-{key}", revision.digest))
-                                    .subtle()
-                                    .height(24.0)
-                                    .show()
-                                    .clicked
-                                {
-                                    actions.push(UserAction::ActivateMember {
-                                        digest: revision.digest.clone(),
-                                        group: group.to_owned(),
-                                        id: id.clone(),
-                                    });
-                                }
-                            }
-                        }
-                        if f.action("Remove staged copy (keep installed members)")
-                            .id(&format!("remove-{}", revision.digest))
-                            .subtle()
-                            .height(24.0)
-                            .show()
-                            .clicked
-                        {
-                            actions.push(UserAction::RemoveDistribution(revision.digest.clone()));
-                        }
-                    }
-                    let revisions = state.revisions.clone();
-                    for revision in &revisions {
-                        let m = &revision.manifest;
-                        if !matches_extension(
-                            &query,
-                            &m.id,
-                            &m.name,
-                            m.description.as_deref(),
-                            &m.metadata.keywords,
-                        ) {
-                            continue;
-                        }
-                        let label = format!(
-                            "{} · {} · {}",
-                            m.name,
-                            m.version,
-                            revision.digest.chars().take(12).collect::<String>()
-                        );
-                        f.text(&label).size(text::UI).color(p.text).show();
-                        if let Some(description) = &m.description {
-                            f.text(description)
-                                .size(text::SMALL)
-                                .color(p.muted)
-                                .wrap(true)
-                                .show();
-                        }
-                        if state.active_kind() == Some(crate::state::ActiveBackendKind::LocalDaemon)
-                            && m.setup_trigger().is_some()
-                        {
-                            super::workflows::workflow_setup(f, state, revision, actions);
-                        }
-                        for b in state
-                            .bindings
-                            .iter()
-                            .filter(|b| b.revision.digest == revision.digest)
-                        {
-                            f.row().gap(6.0).items_center().show(|f| {
-                                f.text(&b.schedule).size(text::SMALL).color(p.faint).show();
-                                if state.active_kind()
-                                    == Some(crate::state::ActiveBackendKind::LocalDaemon)
-                                    && f.action("Manage")
-                                        .id(&format!("manage-{}", b.schedule))
-                                        .subtle()
-                                        .height(24.0)
-                                        .show()
-                                        .clicked
-                                {
-                                    actions
-                                        .push(super::workflows::workflow_view(b.schedule.clone()));
-                                }
-                                for a in b.available() {
-                                    let trigger = a.operation == Operation::Trigger;
-                                    if trigger
-                                        && b.runtime
-                                            .as_ref()
-                                            .is_some_and(|r| r.signal_pending == Some(true))
-                                    {
-                                        continue;
-                                    }
-                                    let label = if trigger {
-                                        format!("New run · {}", a.title)
-                                    } else {
-                                        a.title.clone()
-                                    };
-                                    if f.action(&label)
-                                        .id(&format!("extension-{}-{}", b.schedule, a.id))
-                                        .subtle()
-                                        .height(24.0)
-                                        .show()
-                                        .clicked
-                                    {
-                                        actions.push(UserAction::InvokeExtension(b.invocation(
-                                            a,
-                                            trigger.then(|| uuid::Uuid::new_v4().to_string()),
-                                        )));
-                                    }
-                                }
-                            });
-                            if let Some(runtime) = &b.runtime {
-                                let attention = runtime
-                                    .readiness
-                                    .as_ref()
-                                    .is_some_and(|r| r.needs_attention());
-                                f.text(&runtime.summary())
-                                    .size(text::SMALL)
-                                    .color(if attention { p.warning } else { p.muted })
-                                    .wrap(true)
-                                    .show();
-                                for line in runtime.details() {
-                                    f.text(&line)
-                                        .size(text::SMALL)
-                                        .color(p.muted)
-                                        .wrap(true)
-                                        .show();
-                                }
-                            }
-                        }
-                    }
-                    if !plugins.is_empty()
-                        || (state.revisions.is_empty() && state.distributions.is_empty())
-                    {
-                        plugin_rows(&plugins, &query, f, actions);
-                    }
-                });
-            });
-        },
-    );
-    if let Some((close_clicked, _)) = out
-        && close_clicked
-    {
-        actions.push(UserAction::TogglePluginsDrawer);
-    }
-}
-
-pub(crate) fn export_transcript_dialog(state: &AppState, actions: &mut Vec<UserAction>) {
+pub(crate) fn export_transcript_dialog(state: &mut AppState, actions: &mut Vec<UserAction>) {
     let title = state
         .session
         .thread_id
@@ -2058,9 +1574,116 @@ pub(crate) fn export_transcript_dialog(state: &AppState, actions: &mut Vec<UserA
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect::<String>()
     );
-    if let Ok(path) = optics_window::pick_save_path(Some("Export Transcript"), Some(&default_name))
-    {
+    let dialog = FileDialog::new().title("Export Transcript");
+    if let Some(path) = super::dialogs::local_path(
+        dialog.pick_save_path(Some(&default_name)),
+        &mut state.toasts,
+    ) {
         let content = transcript_markdown(&title, &state.session);
         actions.push(UserAction::ExportTranscriptTo { path, content });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tests::click_named;
+    use optics_app::ui::{Ui, key, mods};
+
+    #[test]
+    fn provider_settings_open_extensions_with_or_without_a_thread() {
+        use crate::state::{
+            ActiveBackendKind,
+            discover::{DiscoverAction, DiscoverFilter},
+        };
+        for thread in [None, Some("thread".into())] {
+            let mut state = AppState {
+                connection: ConnectionState::Ready {
+                    kind: ActiveBackendKind::LocalDaemon,
+                    endpoint: "private".into(),
+                },
+                settings_open: true,
+                settings_tab: SettingsTab::Providers,
+                ..AppState::default()
+            };
+            state.session.thread_id = thread;
+            let mut ui = Ui::headless().unwrap();
+            let actions = click_named(&mut ui, &mut state, "Browse providers");
+            assert_eq!(
+                actions,
+                [UserAction::Discover(DiscoverAction::Open(
+                    DiscoverFilter::Providers
+                ))]
+            );
+            reducer::apply_action(&mut state, actions[0].clone());
+            assert!(!state.settings_open);
+            assert_eq!(state.discover.filter, DiscoverFilter::Providers);
+        }
+    }
+
+    #[test]
+    fn confirmation_intercepts_background_clicks_and_dispatches_only_the_clicked_action() {
+        let mut state = AppState {
+            pending_delete: Some("New thread".into()),
+            ..AppState::default()
+        };
+        let mut ui = Ui::headless().unwrap();
+        assert!(click_named(&mut ui, &mut state, "Extensions").is_empty());
+        assert_eq!(
+            click_named(&mut ui, &mut state, "Cancel"),
+            [UserAction::CloseTopOverlay],
+        );
+        assert_eq!(
+            click_named(&mut ui, &mut state, "Delete"),
+            [UserAction::ConfirmDelete],
+        );
+    }
+
+    #[test]
+    fn confirmation_fits_scaled_titles_and_cycles_from_cancel() {
+        let title = "很长的会话标题\n".repeat(24);
+        let mut ui = Ui::headless().unwrap();
+        let mut render = |input: &Input| {
+            let out = ui.frame(input, |f| {
+                let mut actions = Vec::new();
+                f.set_text_scale(1.5);
+                f.action("Behind").show();
+                delete_confirmation(f, input, &title, &mut actions);
+                actions
+            });
+            let snapshot = ui.snapshot().unwrap();
+            let nodes = snapshot.accessibility_nodes();
+            let bounds = |name: &str| {
+                nodes
+                    .iter()
+                    .find(|n| n.name.as_deref() == Some(name))
+                    .unwrap()
+                    .bounds
+            };
+            let cancel = bounds("Cancel");
+            let delete = bounds("Delete");
+            assert!(bounds("Delete thread?").y > 0.);
+            assert!(cancel.x > 0. && cancel.x + cancel.w < delete.x);
+            assert!(delete.y + delete.h < 400. && delete.x + delete.w < 320.);
+            assert!(ui.stats().overflow.is_empty());
+            ui.activate(&snapshot).unwrap();
+            out
+        };
+        let input = || Input::new((320., 400.), 1. / 60.);
+        let enter = || {
+            let mut i = input();
+            i.push_key(key::RETURN, true, false);
+            i
+        };
+        assert!(render(&input()).is_empty());
+        assert_eq!(render(&enter()), [UserAction::CloseTopOverlay]);
+        for modifiers in [0, mods::SHIFT] {
+            for expected in [UserAction::ConfirmDelete, UserAction::CloseTopOverlay] {
+                let mut tab = input();
+                tab.set_mods(modifiers).push_key(key::TAB, true, false);
+                assert!(render(&tab).is_empty());
+                assert_eq!(render(&enter()), [expected]);
+            }
+        }
     }
 }

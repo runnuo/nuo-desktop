@@ -1,23 +1,42 @@
-//! Navigation, project history and application preferences.
+//! Navigation, personal thread folders and application preferences.
 
-use optics_ui::{Align, Color, Frame, IconId, Style};
+mod folders;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+
+use optics_app::ui::{
+    Align, Color, Frame, IconId, Input, MouseButton, Response, Style,
+    patterns::{MenuItem, PopupMenu},
+};
 
 use crate::state::session_view::ThreadItem;
-use crate::state::{AppState, UserAction};
+use crate::state::{ActiveBackendKind, AppState, PluginTab, ThreadFolder, UserAction};
+use crate::ui::hints::{Hint, Hints};
 use crate::ui::layout::{metric, text};
 use crate::ui::theme::{self, Palette};
 
-pub fn build(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction>, width: f32) {
+use folders::{Drag, FolderEditor};
+
+#[derive(Default)]
+pub(crate) struct SidebarState {
+    editor: Option<FolderEditor>,
+    drag: Option<Drag>,
+}
+
+pub fn build(
+    state: &mut AppState,
+    f: &mut Frame<'_>,
+    actions: &mut Vec<UserAction>,
+    width: f32,
+    input: &Input,
+) {
     let p = theme::palette(f);
 
-    let workspace = state.workspace_path.display().to_string();
-    let active_id = state.session.thread_id.clone();
-    let hints = width >= 222.0 && state.text_scale <= 1.15;
-    let pinned_ids = &state.pinned_threads;
-    let threads = &state.threads;
-    let is_pinned = |id: &str| pinned_ids.iter().any(|p| p == id);
+    let kind = state.active_kind();
+    let shortcuts = width >= 222.0 && state.text_scale <= 1.15;
     let icons = state.icons;
-
     f.push_id("sidebar");
     f.column()
         .width(width)
@@ -26,16 +45,16 @@ pub fn build(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserActi
         .padding_xy(10.0, 8.0)
         .bg(p.bg_deep)
         .show(|f| {
-            if active_id.is_some()
-                && nav_row(
-                    f,
-                    &p,
-                    "sidebar_new_thread",
-                    icons.compose,
-                    "New session",
-                    hints.then_some("Ctrl N"),
-                    None,
-                )
+            if nav_row(
+                f,
+                &p,
+                "sidebar_new_thread",
+                icons.compose,
+                "New thread",
+                false,
+                shortcuts.then_some("Ctrl N"),
+            )
+            .clicked
             {
                 actions.push(UserAction::CreateThread);
             }
@@ -45,198 +64,81 @@ pub fn build(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserActi
                 "sidebar_search",
                 icons.command,
                 "Commands",
-                hints.then_some("Ctrl K"),
-                None,
-            ) {
+                false,
+                shortcuts.then_some("Ctrl K"),
+            )
+            .clicked
+            {
                 actions.push(UserAction::OpenPalette);
             }
             if nav_row(
                 f,
                 &p,
-                "sidebar_plugins",
+                "sidebar_extensions",
+                icons.extensions,
+                "Extensions",
+                state.discover.active() && !state.discover.connections_page(),
+                if !state.desktop_plugins.diagnostics.is_empty() {
+                    Some("!")
+                } else {
+                    (shortcuts && width >= 232.).then_some("Ctrl Shift X")
+                },
+            )
+            .hint(&state.hints, "Extension marketplace (Ctrl+Shift+X)")
+            .clicked
+            {
+                actions.push(UserAction::Discover(
+                    crate::state::discover::DiscoverAction::Resume,
+                ));
+            }
+            if nav_row(
+                f,
+                &p,
+                "sidebar_connections",
                 icons.plug,
-                "Server plugins",
+                "Connections",
+                state.discover.connections_page(),
                 None,
+            )
+            .hint(&state.hints, "Manage provider connections")
+            .clicked
+            {
+                actions.push(UserAction::Discover(
+                    crate::state::discover::DiscoverAction::Connections,
+                ));
+            }
+            if matches!(
+                kind,
+                Some(ActiveBackendKind::LocalDaemon | ActiveBackendKind::Remote)
+            ) && nav_row(
+                f,
+                &p,
+                "sidebar_workflows",
+                icons.branch,
+                "Workflows",
+                false,
                 None,
-            ) {
-                actions.push(UserAction::TogglePluginsDrawer);
-            }
-            if active_id.is_some()
-                && nav_row(
-                    f,
-                    &p,
-                    "workspace_change",
-                    icons.folder,
-                    super::project_name(&workspace),
-                    Some("Change"),
-                    Some(&workspace),
-                )
+            )
+            .hint(&state.hints, "Schedules and shared actions")
+            .clicked
             {
-                super::choose_workspace(actions);
+                actions.push(UserAction::OpenPluginTab(PluginTab::Workflows));
             }
-            f.spacer(14.0);
-            f.row()
-                .padding_xy(10.0, 4.0)
-                .items_center()
-                .gap(8.0)
-                .show(|f| {
-                    f.text("Sessions")
-                        .size(text::SMALL)
-                        .weight(580.0)
-                        .color(p.faint)
-                        .show();
-                    super::flex_spacer(f);
-                    if !threads.is_empty() {
-                        f.text(&threads.len().to_string())
-                            .size(text::SMALL)
-                            .color(p.faint)
-                            .show();
-                    }
-                });
-            if threads.len() > 1
-                || (!threads.is_empty() && !state.thread_filter_buf.as_str().is_empty())
-            {
-                f.field("search_threads", &mut state.thread_filter_buf)
-                    .placeholder("Filter sessions…")
-                    .height(32.0)
-                    .style(
-                        Style::new()
-                            .with_bg(p.layer1)
-                            .with_border(Color::TRANSPARENT)
-                            .with_padding(8.0),
-                    )
-                    .show();
-                f.spacer(5.0);
-            }
-            // Filtered list
-            let query = state.thread_filter_buf.as_str().trim().to_lowercase();
-            let filtered: Vec<&ThreadItem> = threads
-                .iter()
-                .filter(|t| {
-                    query.is_empty()
-                        || t.title.to_lowercase().contains(&query)
-                        || t.id.to_lowercase().contains(&query)
-                        || t.workspace.to_lowercase().contains(&query)
-                })
-                .collect();
-            let pinned_rows: Vec<&ThreadItem> = filtered
-                .iter()
-                .copied()
-                .filter(|t| is_pinned(&t.id))
-                .collect();
-            let mut groups: Vec<(String, Vec<&ThreadItem>)> = Vec::new();
-            for thread in filtered.iter().copied().filter(|t| !is_pinned(&t.id)) {
-                let ws = if thread.workspace.trim().is_empty() {
-                    "Workspace".to_string()
-                } else {
-                    thread.workspace.clone()
-                };
-                if let Some((_, rows)) = groups.iter_mut().find(|(key, _)| *key == ws) {
-                    rows.push(thread);
-                } else {
-                    groups.push((ws, vec![thread]));
-                }
-            }
+            f.spacer(14.);
+            history(state, f, actions, input, &p, shortcuts);
 
-            f.scroll_area("threads_scroll").flex(1.0).show(|f| {
-                f.column().cross(Align::Stretch).gap(1.0).show(|f| {
-                    let mut any = false;
-                    if !pinned_rows.is_empty() {
-                        any = true;
-                        section_header(f, &p, icons.pin, "Pinned", pinned_rows.len(), None);
-                        for thread in pinned_rows {
-                            f.push_id(&thread.id);
-                            thread_row(f, &p, icons, thread, active_id.as_deref(), true, actions);
-                            f.pop_id();
-                        }
-                        f.spacer(4.0);
-                    }
-
-                    for (workspace_key, rows) in &groups {
-                        any = true;
-                        f.push_id(workspace_key);
-                        let collapsed =
-                            query.is_empty() && state.collapsed_projects.contains(workspace_key);
-                        if section_header(
-                            f,
-                            &p,
-                            icons.folder,
-                            super::project_name(workspace_key),
-                            rows.len(),
-                            query.is_empty().then_some(if collapsed {
-                                icons.right
-                            } else {
-                                icons.down
-                            }),
-                        ) {
-                            if collapsed {
-                                state.collapsed_projects.remove(workspace_key);
-                            } else {
-                                state.collapsed_projects.insert(workspace_key.clone());
-                            }
-                        }
-                        if collapsed {
-                            f.pop_id();
-                            continue;
-                        }
-                        for thread in rows {
-                            f.push_id(&thread.id);
-                            thread_row(f, &p, icons, thread, active_id.as_deref(), false, actions);
-                            f.pop_id();
-                        }
-                        f.spacer(4.0);
-                        f.pop_id();
-                    }
-
-                    if !any {
-                        f.row()
-                            .padding_xy(10.0, 8.0)
-                            .items_center()
-                            .gap(8.0)
-                            .show(|f| {
-                                f.push_style(Style::new().with_fg(p.faint));
-                                f.icon(
-                                    if threads.is_empty() {
-                                        icons.history
-                                    } else {
-                                        icons.search
-                                    },
-                                    16.0,
-                                );
-                                f.pop_style();
-                                f.text(if threads.is_empty() {
-                                    "No sessions yet"
-                                } else {
-                                    "No matches"
-                                })
-                                .size(text::SMALL)
-                                .color(p.faint)
-                                .flex(1.0)
-                                .ellipsis()
-                                .show();
-                                if !threads.is_empty()
-                                    && f.icon_action("clear_filter", icons.close)
-                                        .size(24.0, 24.0)
-                                        .tooltip("Clear filter")
-                                        .show()
-                                        .clicked
-                                {
-                                    state.thread_filter_buf.set("");
-                                }
-                            });
-                    }
-                });
-            });
-
+            f.spacer(8.);
             if nav_row(
                 f,
                 &p,
                 "sidebar_shortcuts",
                 icons.keyboard,
                 "Shortcuts",
+                false,
                 None,
-                None,
-            ) {
+            )
+            .clicked
+            {
                 actions.push(UserAction::SelectSettingsTab(
                     crate::state::settings::SettingsTab::Shortcuts,
                 ));
@@ -249,19 +151,25 @@ pub fn build(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserActi
                         "sidebar_settings",
                         icons.settings,
                         "Settings",
+                        false,
                         None,
-                        None,
-                    ) {
+                    )
+                    .clicked
+                    {
                         actions.push(UserAction::OpenSettings);
                     }
                 });
                 if f.icon_action("sidebar_theme", icons.theme)
+                    .subtle()
                     .size(32.0, 32.0)
-                    .tooltip(&format!(
-                        "Theme · {} · Click to cycle",
-                        state.theme_mode.short_label()
-                    ))
                     .show()
+                    .hint(
+                        &state.hints,
+                        &format!(
+                            "Theme · {} · Click to cycle",
+                            state.theme_mode.short_label()
+                        ),
+                    )
                     .clicked
                 {
                     actions.push(UserAction::CycleTheme);
@@ -277,33 +185,40 @@ fn nav_row(
     id: &str,
     icon: IconId,
     label: &str,
+    selected: bool,
     hint: Option<&str>,
-    tooltip: Option<&str>,
-) -> bool {
-    let row = f.row().id_label(id, label);
-    let row = if let Some(tip) = tooltip {
-        row.tooltip(tip)
-    } else {
-        row
-    };
-    let (resp, ()) = row
-        .height(34.0)
+) -> Response {
+    let primary = id == "sidebar_new_thread";
+    let (resp, ()) = f
+        .row()
+        .id_label(id, label)
+        .height(if primary { 38. } else { 34. })
         .padding_xy(10.0, 0.0)
         .gap(10.0)
         .items_center()
         .corner_radii(metric::RADIUS)
+        .bg(if selected {
+            p.selection
+        } else {
+            Color::TRANSPARENT
+        })
         .style(
             Style::new()
-                .with_bg_hover(p.hover)
+                .with_bg_hover(if selected { p.selection } else { p.hover })
                 .with_bg_pressed(p.pressed),
         )
         .show(|f| {
-            f.push_style(Style::new().with_fg(p.icon_muted));
+            f.push_style(Style::new().with_fg(if primary || selected {
+                p.accent
+            } else {
+                p.icon_muted
+            }));
             f.icon(icon, 18.0);
             f.pop_style();
             f.text(label)
                 .size(text::UI)
-                .color(p.text)
+                .weight(if primary || selected { 590. } else { 460. })
+                .color(if selected { p.accent } else { p.text })
                 .flex(1.0)
                 .ellipsis()
                 .show();
@@ -311,164 +226,395 @@ fn nav_row(
                 f.text(hint).size(text::MICRO).color(p.faint).show();
             }
         });
-    resp.clicked
+    resp
 }
 
-fn section_header(
+fn row_button(
+    hints: &Hints,
     f: &mut Frame<'_>,
     p: &Palette,
-    icon: IconId,
+    id: &str,
     label: &str,
-    count: usize,
-    toggle: Option<IconId>,
-) -> bool {
-    let mut clicked = false;
+    icon: IconId,
+    disabled: bool,
+) -> Response {
     f.row()
-        .height(30.0)
-        .padding_xy(8.0, 0.0)
-        .gap(6.0)
+        .id_label(id, label)
+        .disabled(disabled)
+        .width(24.)
+        .height(24.)
         .items_center()
-        .show(|f| {
-            f.push_style(Style::new().with_fg(p.icon_muted));
-            f.icon(icon, 13.0);
-            f.pop_style();
-            f.text(label)
-                .size(text::SMALL)
-                .weight(550.0)
-                .color(p.muted)
-                .ellipsis()
-                .flex(1.0)
-                .show();
-            f.text(&count.to_string())
-                .size(text::MICRO)
-                .color(p.faint)
-                .show();
-            if let Some(icon) = toggle {
-                clicked = f
-                    .icon_action("toggle_project", icon)
-                    .size(22.0, 22.0)
-                    .subtle()
-                    .tooltip("Expand or collapse project")
-                    .show()
-                    .clicked;
-            }
-        });
-    clicked
-}
-
-fn thread_row(
-    f: &mut Frame<'_>,
-    p: &Palette,
-    icons: crate::ui::icons::IconSet,
-    thread: &ThreadItem,
-    active_id: Option<&str>,
-    pinned: bool,
-    actions: &mut Vec<UserAction>,
-) {
-    let active = active_id == Some(thread.id.as_str());
-    let hovered = f.motion("thread_row").hover_t > 0.05;
-    let show_actions = active || pinned || hovered;
-    let label = thread.title.as_str();
-    let lower = thread.status.to_lowercase();
-    let busy = lower.contains("run") || lower == "active" || lower.contains("stream");
-    let failed = lower.contains("fail") || lower.contains("error");
-    let status_ink = if failed {
-        p.danger
-    } else if busy {
-        p.accent
-    } else {
-        p.muted
-    };
-
-    let (resp, (pin_clicked, delete_clicked)) = f
-        .row()
-        .id_label("thread_row", label)
-        .tooltip(label)
-        .height(34.0)
-        .padding_xy(7.0, 0.0)
-        .gap(5.0)
-        .items_center()
-        .corner_radii(metric::RADIUS)
-        .bg(if active {
-            p.selection
-        } else {
-            Color::TRANSPARENT
-        })
+        .align(Align::Center)
+        .corner_radii(7.)
         .style(
             Style::new()
                 .with_bg_hover(p.hover)
                 .with_bg_pressed(p.pressed),
         )
         .show(|f| {
-            f.push_style(Style::new().with_fg(if active && !failed {
-                p.accent
-            } else {
-                status_ink
-            }));
-            f.icon(
-                if failed || busy {
-                    icons.dot
-                } else {
-                    icons.chat
-                },
-                15.0,
-            );
+            f.push_style(Style::new().with_fg(if disabled { p.faint } else { p.muted }));
+            f.icon(icon, 15.);
             f.pop_style();
-            f.text(label)
-                .size(text::UI)
-                .weight(if active { 530.0 } else { 440.0 })
-                .color(if active { p.text } else { p.muted })
-                .ellipsis()
-                .flex(1.0)
-                .show();
-            if (failed || busy) && !show_actions {
-                f.text(if failed { "Error" } else { "Active" })
-                    .size(text::MICRO)
-                    .color(status_ink)
-                    .show();
-            }
-            if show_actions {
-                let pin_clicked = f
-                    .icon_action("thread_pin", icons.pin)
-                    .tooltip(if pinned { "Unpin" } else { "Pin" })
-                    .style(
-                        Style::new()
-                            .with_fg(if pinned { p.accent } else { p.muted })
-                            .with_font_size(15.0),
-                    )
-                    .subtle()
-                    .size(24.0, 24.0)
-                    .show()
-                    .clicked;
-                let delete_clicked = (active || hovered)
-                    && f.icon_action("thread_delete", icons.trash)
-                        .tooltip("Delete session")
-                        .style(
-                            Style::new()
-                                .with_fg(p.muted)
-                                .with_font_size(15.0)
-                                .with_bg_hover(p.danger.with_alpha(46)),
-                        )
-                        .subtle()
-                        .size(24.0, 24.0)
-                        .show()
-                        .clicked;
-                (pin_clicked, delete_clicked)
-            } else {
-                if !failed && !busy && thread.message_count > 0 {
-                    f.text(&thread.message_count.to_string())
-                        .size(text::MICRO)
-                        .color(p.faint)
-                        .show();
+        })
+        .0
+        .hint(hints, label)
+}
+
+fn history(
+    state: &mut AppState,
+    f: &mut Frame<'_>,
+    actions: &mut Vec<UserAction>,
+    input: &Input,
+    p: &Palette,
+    wide: bool,
+) {
+    let count = state.threads.iter().filter(|t| t.message_count > 0).count();
+    let modal = state.modal_open() || f.has_open_overlay();
+    let mut list = ThreadList {
+        icons: state.icons,
+        hints: &state.hints,
+        active: state
+            .session
+            .thread_id
+            .as_deref()
+            .filter(|_| !state.discover.active()),
+        folders: &state.thread_folders,
+        sidebar: &mut state.sidebar,
+        input,
+        actions,
+        p,
+    };
+    list.update_drag(modal);
+    list.heading(f, count, wide);
+    if list.edit_folder(f, modal) {
+        state.thread_filter_buf.set("");
+    }
+    if count > 1 || !state.thread_filter_buf.as_str().is_empty() {
+        f.field("search_threads", &mut state.thread_filter_buf)
+            .leading(list.icons.search, 15.)
+            .placeholder("Filter threads…")
+            .height(32.)
+            .style(
+                Style::new()
+                    .with_bg(p.rail_fill())
+                    .with_bg_hover(Color::TRANSPARENT)
+                    .with_corner_radius(9.)
+                    .with_padding(10.),
+            )
+            .show();
+        f.spacer(6.);
+    }
+
+    // Keep server order within each section and render each thread exactly once.
+    let query = state.thread_filter_buf.as_str().trim().to_lowercase();
+    let pins: HashSet<_> = state.pinned_threads.iter().collect();
+    let mut membership = HashMap::new();
+    for (i, folder) in list.folders.iter().enumerate() {
+        for id in &folder.threads {
+            membership.insert(id, i);
+        }
+    }
+    let mut pinned = Vec::new();
+    let mut grouped = vec![Vec::new(); list.folders.len()];
+    let mut unfiled = Vec::new();
+    let mut matches = 0;
+    for thread in state.threads.iter().filter(|t| t.message_count > 0) {
+        if !query.is_empty()
+            && ![&thread.title, &thread.id, &thread.workspace]
+                .iter()
+                .any(|s| s.to_lowercase().contains(&query))
+        {
+            continue;
+        }
+        matches += 1;
+        if pins.contains(&thread.id) {
+            pinned.push(thread);
+        } else if let Some(&index) = membership.get(&thread.id) {
+            grouped[index].push(thread);
+        } else {
+            unfiled.push(thread);
+        }
+    }
+
+    f.scroll_area("threads_scroll").flex(1.).show(|f| {
+        f.column().cross(Align::Stretch).gap(1.).show(|f| {
+            if !pinned.is_empty() {
+                f.row()
+                    .height(30.)
+                    .padding_xy(10., 0.)
+                    .gap(8.)
+                    .items_center()
+                    .show(|f| {
+                        f.push_style(Style::new().with_fg(p.icon_muted));
+                        f.icon(list.icons.pin, 15.);
+                        f.pop_style();
+                        f.text("Pinned")
+                            .size(text::SMALL)
+                            .weight(570.)
+                            .color(p.text)
+                            .flex(1.)
+                            .show();
+                        f.text(&pinned.len().to_string())
+                            .size(text::MICRO)
+                            .color(p.faint)
+                            .show();
+                    });
+                for thread in pinned {
+                    list.thread_row(f, thread, true, None);
                 }
-                (false, false)
+                f.spacer(6.);
+            }
+            for (folder, rows) in state.thread_folders.iter().zip(grouped) {
+                f.push_id(&folder.id);
+                let collapsed = query.is_empty() && state.collapsed_folders.contains(&folder.id);
+                if list.folder_header(f, folder, rows.len(), collapsed, query.is_empty()) {
+                    if collapsed {
+                        state.collapsed_folders.remove(&folder.id);
+                    } else {
+                        state.collapsed_folders.insert(folder.id.clone());
+                    }
+                }
+                if !collapsed {
+                    for thread in rows {
+                        list.thread_row(f, thread, false, Some(folder.id.as_str()));
+                    }
+                }
+                f.pop_id();
+            }
+            if !list.folders.is_empty() && !unfiled.is_empty() {
+                f.spacer(6.);
+            }
+            for thread in unfiled {
+                list.thread_row(f, thread, false, None);
+            }
+            if matches == 0 {
+                f.row()
+                    .padding_xy(10., 8.)
+                    .items_center()
+                    .gap(8.)
+                    .show(|f| {
+                        f.push_style(Style::new().with_fg(p.faint));
+                        f.icon(
+                            if query.is_empty() {
+                                list.icons.history
+                            } else {
+                                list.icons.search
+                            },
+                            16.,
+                        );
+                        f.pop_style();
+                        f.text(if query.is_empty() {
+                            "No threads yet"
+                        } else {
+                            "No matches"
+                        })
+                        .size(text::SMALL)
+                        .color(p.faint)
+                        .flex(1.)
+                        .ellipsis()
+                        .show();
+                        if !query.is_empty()
+                            && f.icon_action("clear_filter", list.icons.close)
+                                .size(24., 24.)
+                                .show()
+                                .hint(list.hints, "Clear filter")
+                                .clicked
+                        {
+                            state.thread_filter_buf.set("");
+                        }
+                    });
             }
         });
-    if pin_clicked {
-        actions.push(UserAction::TogglePinThread(thread.id.clone()));
-    } else if delete_clicked {
-        actions.push(UserAction::RequestDelete(thread.id.clone()));
-    } else if resp.clicked {
-        actions.push(UserAction::SelectThread(thread.id.clone()));
+    });
+    if !input.mouse_down(MouseButton::Left) || input.mouse_released(MouseButton::Left) {
+        state.sidebar.drag = None;
+    }
+}
+
+struct ThreadList<'a> {
+    icons: crate::ui::icons::IconSet,
+    p: &'a Palette,
+    hints: &'a Hints,
+    active: Option<&'a str>,
+    folders: &'a [ThreadFolder],
+    sidebar: &'a mut SidebarState,
+    input: &'a Input,
+    actions: &'a mut Vec<UserAction>,
+}
+
+impl ThreadList<'_> {
+    fn thread_row(
+        &mut self,
+        f: &mut Frame<'_>,
+        thread: &ThreadItem,
+        pinned: bool,
+        folder: Option<&str>,
+    ) {
+        f.push_id(&thread.id);
+        self.render_row(f, thread, pinned, folder);
+        f.pop_id();
+    }
+
+    fn render_row(
+        &mut self,
+        f: &mut Frame<'_>,
+        thread: &ThreadItem,
+        pinned: bool,
+        folder: Option<&str>,
+    ) {
+        let (p, icons) = (self.p, self.icons);
+        let active = self.active == Some(thread.id.as_str());
+        let dragging = self.dragging();
+        let show_actions = !dragging
+            && (active
+                || f.motion("thread_row").hover_t > 0.05
+                || f.place_is_open("thread_menu")
+                || f.place_is_open("folder_picker"));
+        let label = thread.title.as_str();
+        let lower = thread.status.to_lowercase();
+        let busy = lower.contains("run") || lower == "active" || lower.contains("stream");
+        let failed = lower.contains("fail") || lower.contains("error");
+        let ink = if failed { p.danger } else { p.accent };
+        let (resp, menu_button) = f
+            .row()
+            .id_label("thread_row", label)
+            .height(33.)
+            .padding_xy(10., 0.)
+            .gap(8.)
+            .items_center()
+            .corner_radii(metric::RADIUS)
+            .bg(if active {
+                p.selection
+            } else {
+                Color::TRANSPARENT
+            })
+            .style(
+                Style::new()
+                    .with_bg_hover(if dragging && !pinned {
+                        p.selection
+                    } else {
+                        p.hover
+                    })
+                    .with_bg_pressed(p.pressed),
+            )
+            .show(|f| {
+                if folder.is_some() {
+                    f.spacer(8.);
+                }
+                if failed || busy {
+                    f.push_style(Style::new().with_fg(ink));
+                    f.icon(icons.dot, 15.);
+                    f.pop_style();
+                } else {
+                    f.spacer(15.);
+                }
+                f.text(label)
+                    .size(text::UI)
+                    .weight(if active { 530. } else { 440. })
+                    .color(if active { p.text } else { p.muted })
+                    .ellipsis()
+                    .flex(1.)
+                    .show();
+                if show_actions {
+                    Some(row_button(
+                        self.hints,
+                        f,
+                        p,
+                        "thread_options",
+                        &format!("Options for {label}"),
+                        icons.more,
+                        false,
+                    ))
+                } else {
+                    if failed || busy {
+                        f.text(if failed { "Error" } else { "Active" })
+                            .size(text::MICRO)
+                            .color(ink)
+                            .show();
+                    } else {
+                        f.text(&thread.message_count.to_string())
+                            .size(text::MICRO)
+                            .color(p.faint)
+                            .show();
+                    }
+                    None
+                }
+            });
+        resp.hint(self.hints, label);
+        if dragging {
+            if !pinned {
+                self.drop_on(resp, folder);
+            }
+            return;
+        }
+        if let Some(button) = menu_button
+            && self.thread_menu(f, button, thread, pinned, folder)
+        {
+            return;
+        }
+        if resp.pressed
+            && self.input.mouse_pressed(MouseButton::Left)
+            && !menu_button.is_some_and(|b| b.hovered)
+        {
+            self.sidebar.drag = Some(Drag::new(thread, folder, pinned, self.input.cursor()));
+        }
+        if resp.clicked {
+            self.actions
+                .push(UserAction::SelectThread(thread.id.clone()));
+        }
+    }
+
+    fn thread_menu(
+        &mut self,
+        f: &mut Frame<'_>,
+        button: Response,
+        thread: &ThreadItem,
+        pinned: bool,
+        folder: Option<&str>,
+    ) -> bool {
+        const MENU: &str = "thread_menu";
+        if button.clicked {
+            f.place_toggle(MENU);
+        }
+        if f.place_is_open(MENU) {
+            let mut items = vec![
+                MenuItem::new(if pinned { "Unpin thread" } else { "Pin thread" })
+                    .icon(self.icons.pin),
+            ];
+            let can_move = self
+                .folders
+                .iter()
+                .any(|other| Some(other.id.as_str()) != folder);
+            if can_move {
+                items.push(MenuItem::new("Move to folder…").icon(self.icons.folder));
+            }
+            if folder.is_some() {
+                items.push(MenuItem::new("Move out of folder").icon(self.icons.arrow_right));
+            }
+            items.push(MenuItem::new("Delete thread").icon(self.icons.trash));
+            match PopupMenu::new(MENU)
+                .width(226.)
+                .show(f, button.rect, &items)
+            {
+                Some(0) => self
+                    .actions
+                    .push(UserAction::TogglePinThread(thread.id.clone())),
+                Some(i) if i == items.len() - 1 => self
+                    .actions
+                    .push(UserAction::RequestDelete(thread.id.clone())),
+                Some(1) if can_move => f.place_open("folder_picker"),
+                Some(_) => self.actions.push(UserAction::MoveToFolder {
+                    thread_id: thread.id.clone(),
+                    folder_id: None,
+                }),
+                None => {}
+            }
+            return true;
+        }
+        if f.place_is_open("folder_picker") {
+            self.folder_picker(f, button.rect, thread, folder);
+            return true;
+        }
+        button.clicked
     }
 }

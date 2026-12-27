@@ -1,11 +1,11 @@
-//! Right inspector rail: compact tabs for tasks, queue, thread metadata, and
-//! plugin admission, styled after OpenCode's side panels.
-
+//! Session inspector. Task progress and recent tool results share a view.
+//! Management and approval actions live in the plugin dialog.
 use nuo_protocol::TodoStatus;
-use optics_ui::{Align, BorderEdges, Color, Frame, Style};
+use optics_app::ui::{Align, Color, Frame, Style};
 
 use crate::state::settings::InspectorTab;
-use crate::state::{AppState, ConnectionState, UserAction};
+use crate::state::{ActiveBackendKind, AppState, ConnectionState, PluginTab, UserAction};
+use crate::ui::hints::Hint;
 use crate::ui::layout::{metric, text};
 use crate::ui::theme::{self, Palette};
 
@@ -22,83 +22,117 @@ pub fn build(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserActi
     f.column()
         .width(width)
         .cross(Align::Stretch)
-        .gap(8.0)
-        .padding_xy(10.0, 8.0)
+        .gap(12.0)
+        .padding_xy(12.0, 8.0)
         .bg(p.bg_deep)
-        .border(p.border_muted)
-        .border_width(1.0)
-        .border_edges(BorderEdges::LEFT)
         .show(|f| {
             f.row().items_center().gap(6.0).height(32.0).show(|f| {
                 f.text("Inspector")
-                    .size(text::UI)
-                    .weight(530.0)
+                    .size(text::H3)
+                    .weight(590.0)
                     .color(p.text)
                     .show();
                 super::flex_spacer(f);
                 if f.icon_action("inspector_open_plugins", icons.plug)
-                    .tooltip("Server plugins")
                     .subtle()
                     .size(26.0, 26.0)
                     .show()
+                    .hint(&state.hints, "Manage plugins")
                     .clicked
                 {
                     actions.push(UserAction::TogglePluginsDrawer);
                 }
                 if f.icon_action("inspector_close", icons.close)
-                    .tooltip("Close inspector")
                     .subtle()
                     .size(26.0, 26.0)
                     .show()
+                    .hint(&state.hints, "Close inspector")
                     .clicked
                 {
                     actions.push(UserAction::ToggleInspector);
                 }
             });
 
-            f.row().gap(2.0).show(|f| {
-                for tab in InspectorTab::ALL {
-                    let active = tab == current_tab;
-                    let (resp, ()) = f
-                        .row()
-                        .id_label(tab_id(tab.label()), tab.label())
-                        .height(24.0)
-                        .padding_xy(4.0, 0.0)
-                        .items_center()
-                        .corner_radii(metric::RADIUS)
-                        .bg(if active { p.layer2 } else { Color::TRANSPARENT })
-                        .style(
-                            Style::new()
-                                .with_bg_hover(p.hover)
-                                .with_bg_pressed(p.pressed),
-                        )
-                        .show(|f| {
-                            f.text(tab.label())
-                                .size(text::SMALL)
-                                .weight(if active { 530.0 } else { 440.0 })
-                                .color(if active { p.text } else { p.muted })
-                                .show();
-                        });
-                    if resp.clicked {
-                        actions.push(UserAction::SelectInspectorTab(tab));
+            let compact = width < 270. * state.text_scale;
+            let selected = if p.dark { p.layer2 } else { p.dialog_fill };
+            f.row()
+                .gap(3.)
+                .padding(3.)
+                .bg(if p.dark { p.bg_base } else { p.layer2 })
+                .corner_radii(11.)
+                .show(|f| {
+                    for tab in InspectorTab::ALL {
+                        let active = tab == current_tab;
+                        let (resp, ()) = f
+                            .row()
+                            .id_label(tab_id(tab.label()), tab.label())
+                            .height(30.)
+                            .flex(1.)
+                            .align(Align::Center)
+                            .items_center()
+                            .corner_radii(metric::RADIUS)
+                            .bg(if active { selected } else { Color::TRANSPARENT })
+                            .style(
+                                Style::new()
+                                    .with_bg_hover(p.hover)
+                                    .with_bg_pressed(p.pressed),
+                            )
+                            .show(|f| {
+                                if compact {
+                                    let icon = match tab {
+                                        InspectorTab::Todos => icons.tasks,
+                                        InspectorTab::Thread => icons.chat,
+                                        InspectorTab::Queue => icons.layers,
+                                        InspectorTab::Plugins => icons.plug,
+                                    };
+                                    f.push_style(Style::new().with_fg(if active {
+                                        p.accent
+                                    } else {
+                                        p.muted
+                                    }));
+                                    f.icon(icon, 17.);
+                                    f.pop_style();
+                                    return;
+                                }
+                                f.text(tab.label())
+                                    .size(text::SMALL)
+                                    .weight(if active { 560.0 } else { 440.0 })
+                                    .color(if active { p.text } else { p.muted })
+                                    .show();
+                            });
+                        if compact {
+                            resp.hint(&state.hints, tab.label());
+                        }
+                        if resp.clicked {
+                            actions.push(UserAction::SelectInspectorTab(tab));
+                        }
                     }
-                }
-            });
-
-            f.row().height(1.0).bg(p.border_muted).show(|_| {});
+                });
 
             f.scroll_area("inspector_scroll").flex(1.0).show(|f| {
+                let content_width = width - 24.;
                 f.column()
-                    .width(width - 22.0)
+                    .width(content_width)
                     .cross(Align::Stretch)
                     .gap(8.0)
                     .show(|f| match current_tab {
-                        InspectorTab::Todos => render_todos(width - 22.0, state, f, actions, &p),
+                        InspectorTab::Todos => {
+                            f.column()
+                                .cross(Align::Stretch)
+                                .gap(12.)
+                                .padding(12.)
+                                .corner_radii(13.)
+                                .bg(p.rail_fill())
+                                .show(|f| {
+                                    render_todos(content_width - 24., state, f, actions, &p);
+                                });
+                            results(content_width, state, f, actions, &p);
+                        }
                         InspectorTab::Queue => {
-                            render_queue(width - 22.0, state, f, actions, icons, &p)
+                            render_queue(content_width, state, f, actions, icons, &p)
                         }
                         InspectorTab::Thread => {
-                            render_thread(width - 22.0, state, f, &title, actions, &p)
+                            render_thread(content_width, state, f, &title, actions, &p)
                         }
                         InspectorTab::Plugins => render_plugins(state, f, actions, icons, &p),
                     });
@@ -140,17 +174,18 @@ fn render_todos(
             .color(p.muted)
             .show();
         super::flex_spacer(f);
-        if f.action("Dock")
-            .id("inspector_todo_dock")
+        if f.icon_action("toggle_dock", state.icons.panel)
+            .size(24., 24.)
             .subtle()
             .height(24.0)
             .show()
+            .hint(&state.hints, "Expand or collapse tasks above the composer")
             .clicked
         {
             actions.push(UserAction::ToggleTodos);
         }
     });
-    f.progress(done as f32 / total as f32, 160.0, 5.0);
+    f.progress(done as f32 / total as f32, width, 5.0);
     for (idx, item) in state.session.todos.iter().enumerate() {
         f.push_id_int(idx as i64);
         let (glyph, color) = match item.status {
@@ -165,10 +200,10 @@ fn render_todos(
                 .max_width(width - 24.0)
                 .wrap(true)
                 .size(text::UI)
-                .color(if matches!(item.status, TodoStatus::Completed) {
-                    p.muted
-                } else {
-                    p.text
+                .color(match item.status {
+                    TodoStatus::Completed | TodoStatus::Cancelled => p.faint,
+                    TodoStatus::InProgress => p.accent,
+                    TodoStatus::Pending => p.text,
                 })
                 .flex(1.0)
                 .show();
@@ -251,10 +286,10 @@ fn render_queue(
                 .flex(1.0)
                 .show();
             if f.icon_action("inspector_queue_remove", icons.close)
-                .tooltip("Remove")
                 .subtle()
                 .size(20.0, 20.0)
                 .show()
+                .hint(&state.hints, "Remove")
                 .clicked
             {
                 actions.push(UserAction::RemoveQueued(item.id.clone()));
@@ -295,6 +330,13 @@ fn render_thread(
             },
         ),
         ("Workspace", state.session_workspace()),
+        (
+            "Agent",
+            state
+                .session
+                .header_identity_label()
+                .unwrap_or_else(|| "—".into()),
+        ),
         (
             "Provider",
             if state.session.provider.is_empty() {
@@ -375,21 +417,21 @@ fn render_thread(
         });
     }
     if let Some(thread_id) = session_thread {
-        f.row().height(1.0).bg(p.border_muted).show(|_| {});
+        f.spacer(8.);
         f.column().cross(Align::Stretch).gap(6.0).show(|f| {
-            f.text("Rename session")
+            f.text("Rename thread")
                 .size(text::UI)
                 .weight(530.0)
                 .color(p.text)
                 .show();
             f.field("inspector_rename_input", &mut state.rename_title_buf)
-                .placeholder("Session title")
+                .placeholder("Thread title")
                 .height(30.0)
                 .style(
                     Style::new()
-                        .with_bg(p.layer1)
-                        .with_border(p.border_muted)
-                        .with_padding(6.0),
+                        .with_bg(p.rail_fill())
+                        .with_bg_hover(Color::TRANSPARENT)
+                        .with_padding(8.0),
                 )
                 .show();
             if f.action("Save title")
@@ -409,6 +451,53 @@ fn render_thread(
     }
 }
 
+fn results(
+    width: f32,
+    state: &AppState,
+    f: &mut Frame<'_>,
+    actions: &mut Vec<UserAction>,
+    p: &Palette,
+) {
+    let session = &state.session;
+    let cards = session
+        .messages
+        .iter()
+        .flat_map(|msg| msg.tool_cards.iter())
+        .chain(&session.streaming_tools)
+        .rev()
+        .take(5);
+    for (i, card) in cards.enumerate() {
+        if i == 0 {
+            f.spacer(6.);
+            f.row().items_center().gap(6.).show(|f| {
+                f.push_style(Style::new().with_fg(p.muted));
+                f.icon(state.icons.terminal, 16.);
+                f.pop_style();
+                f.text("Recent tools")
+                    .size(text::UI)
+                    .weight(590.)
+                    .color(p.text)
+                    .show();
+            });
+        }
+        f.push_id(&card.id);
+        super::chat::render_tool_rows(
+            f,
+            width,
+            std::slice::from_ref(card),
+            &session.tool_display,
+            session.workspace_root.as_deref(),
+            super::view_renderer::ViewContext {
+                state: &session.ui_view_state,
+                plugins: &state.desktop_plugins,
+            },
+            state.icons,
+            actions,
+        );
+        f.pop_id();
+    }
+}
+
 fn render_plugins(
     state: &AppState,
     f: &mut Frame<'_>,
@@ -416,89 +505,84 @@ fn render_plugins(
     icons: crate::ui::icons::IconSet,
     p: &Palette,
 ) {
-    f.row().items_center().gap(6.0).show(|f| {
-        f.text(&format!("{} server plugins", state.server_plugins.len()))
-            .size(text::SMALL)
-            .color(p.muted)
-            .show();
-        super::flex_spacer(f);
-        if f.action("Refresh")
-            .id("inspector_refresh_plugins")
-            .icon(icons.refresh)
+    let local = &state.desktop_plugins;
+    let errors = local.diagnostics.len() + local.extensions.diagnostics.len();
+    let daemon = state.active_kind() == Some(ActiveBackendKind::LocalDaemon);
+    let remote = state.active_kind() == Some(ActiveBackendKind::Remote);
+    for (tab, icon, title, summary) in [
+        (
+            PluginTab::Desktop,
+            icons.layers,
+            "Desktop",
+            format!("{} display plugins · {errors} issues", local.active.len()),
+        ),
+        (
+            PluginTab::Server,
+            icons.plug,
+            "Server",
+            format!("{} plugins", state.server_plugins.len()),
+        ),
+        (
+            PluginTab::Workflows,
+            icons.branch,
+            "Workflows",
+            format!("{} schedules", state.bindings.len()),
+        ),
+    ] {
+        if (tab == PluginTab::Server && !daemon)
+            || (tab == PluginTab::Workflows && !(daemon || remote))
+        {
+            continue;
+        }
+        let (row, ()) = f
+            .row()
+            .id_label(title, title)
+            .items_center()
+            .padding(10.)
+            .gap(9.)
+            .bg(p.rail_fill())
+            .corner_radii(11.)
+            .style(
+                Style::new()
+                    .with_bg_hover(p.hover)
+                    .with_bg_pressed(p.pressed),
+            )
+            .show(|f| {
+                f.push_style(Style::new().with_fg(p.accent));
+                f.icon(icon, 18.);
+                f.column().flex(1.).cross(Align::Stretch).gap(3.).show(|f| {
+                    f.text(title)
+                        .size(text::UI)
+                        .weight(580.)
+                        .color(p.text)
+                        .ellipsis()
+                        .show();
+                    f.text(&summary)
+                        .size(text::SMALL)
+                        .color(if tab == PluginTab::Desktop && errors > 0 {
+                            p.danger
+                        } else {
+                            p.muted
+                        })
+                        .ellipsis()
+                        .show();
+                });
+                f.icon(icons.right, 14.);
+                f.pop_style();
+            });
+        if row.clicked {
+            actions.push(UserAction::OpenPluginTab(tab));
+        }
+    }
+    if !remote
+        && !daemon
+        && f.action("Run mode and servers")
+            .icon(icons.plug)
             .subtle()
-            .height(24.0)
+            .height(32.)
             .show()
             .clicked
-        {
-            actions.push(UserAction::RefreshPlugins);
-        }
-    });
-    if state.server_plugins.is_empty() {
-        f.text("No plugins reported.")
-            .size(text::SMALL)
-            .color(p.muted)
-            .show();
-        return;
-    }
-    for (idx, plugin) in state.server_plugins.iter().enumerate() {
-        f.push_id_int(idx as i64);
-        f.column()
-            .cross(Align::Stretch)
-            .gap(2.0)
-            .padding_xy(8.0, 6.0)
-            .bg(p.layer1)
-            .corner_radii(metric::RADIUS)
-            .show(|f| {
-                f.text(&format!("{}  {}", plugin.name, plugin.id))
-                    .size(text::SMALL)
-                    .weight(530.0)
-                    .color(p.text)
-                    .ellipsis()
-                    .show();
-                f.text(&format!(
-                    "{:?} · {} · {}",
-                    plugin.kind,
-                    plugin.runtime,
-                    plugin.admission.as_str()
-                ))
-                .size(text::MICRO)
-                .color(p.faint)
-                .show();
-                f.row().gap(4.0).show(|f| {
-                    if matches!(
-                        plugin.admission,
-                        nuo_protocol::PluginAdmission::Pending
-                            | nuo_protocol::PluginAdmission::DigestChanged
-                            | nuo_protocol::PluginAdmission::Revoked
-                            | nuo_protocol::PluginAdmission::Expired
-                    ) && f
-                        .action("Approve")
-                        .id("inspector_plugin_approve")
-                        .subtle()
-                        .height(22.0)
-                        .show()
-                        .clicked
-                    {
-                        actions.push(UserAction::ApprovePlugin {
-                            kind: plugin.kind,
-                            id: plugin.id.clone(),
-                        });
-                    }
-                    if plugin.admission == nuo_protocol::PluginAdmission::Trusted
-                        && f.action("Revoke")
-                            .id("inspector_plugin_revoke")
-                            .subtle()
-                            .height(22.0)
-                            .show()
-                            .clicked
-                    {
-                        actions.push(UserAction::RevokePlugin {
-                            kind: plugin.kind,
-                            id: plugin.id.clone(),
-                        });
-                    }
-                });
-            });
-        f.pop_id();
+    {
+        actions.push(UserAction::ToggleConnectionPanel);
     }
 }

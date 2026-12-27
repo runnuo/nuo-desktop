@@ -34,6 +34,12 @@ for package in packages:
     if Path(package["manifest_path"]).parent != expected_root:
         raise SystemExit(f"unexpected package location for {name}: {package['manifest_path']}")
     deps = package["dependencies"]
+    optics = [d for d in deps if d["name"].startswith("optics-")]
+    if {(d["name"], d["kind"]) for d in optics} != {("optics-app", None), ("optics-build", "build")}:
+        raise SystemExit(f"{name} must use optics-app at runtime and optics-build at build time")
+    sources = {d["source"] or "" for d in optics}
+    if len(sources) != 1 or not sources.pop().startswith("git+https://github.com/ming2k/optics?tag=v"):
+        raise SystemExit("optics-app and optics-build must use the same release tag")
     if name in ["nuo-desktop"] and not any(
         d["name"] == "nuo-protocol" and d["kind"] is None and "wire" in d["features"]
         for d in deps
