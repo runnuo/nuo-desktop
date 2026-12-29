@@ -15,19 +15,19 @@ path = "src/main.rs"
 # Desktop owns local execution and remote Wire attachment.
 futures = "0.3"
 tokio-util = { version = "0.7", features = ["codec"] }
-netune = { git = "https://github.com/ming2k/netune.git", tag = "v0.1.4" }
-nuo-workspace = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2", features = ["local"] }
-nuo-authorization = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
-nuo-context = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
-nuo-tool-execution = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
-nuo-agent = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
-nuo-host = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2", features = ["clipboard", "websocket", "marketplace", "image"] }
-nuo-protocol = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2", features = ["wire"] }
-nuo-ui-view = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2" }
-nuo-model-wire = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2" }
+netune = { git = "https://github.com/ming2k/netune.git", tag = "v0.2.1" }
+nuo-workspace = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.3", features = ["local"] }
+nuo-authorization = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.3" }
+nuo-context = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.3" }
+nuo-tool-execution = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.3" }
+nuo-agent = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.3" }
+nuo-host = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.3", features = ["clipboard", "websocket", "marketplace", "image"] }
+nuo-protocol = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.3", features = ["wire"] }
+nuo-ui-view = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.3" }
+nuo-model-wire = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.3" }
 
 # Optics native GPU 2D/UI stack (Linux/Wayland primary target for M0/M1)
-optics-app = { features = ["static"], git = "https://github.com/ming2k/optics", tag = "v0.0.136" }
+optics-app = { features = ["static"], git = "https://github.com/ming2k/optics", tag = "v0.0.137" }
 magimark = { path = "vendor/magimark" }
 
 async-trait = "0.1"
@@ -46,10 +46,10 @@ uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
 
 [build-dependencies]
-optics-build = { git = "https://github.com/ming2k/optics", tag = "v0.0.136" }
+optics-build = { git = "https://github.com/ming2k/optics", tag = "v0.0.137" }
 
 [dev-dependencies]
-nuo-host = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2", features = ["test-path-override"] }
+nuo-host = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.3", features = ["test-path-override"] }
 
 
 [lints.rust]
