@@ -104,7 +104,13 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn profile() -> io::Result<(PathBuf, Option<tempfile::TempDir>)> {
+struct Profile {
+    home: PathBuf,
+    instance: PathBuf,
+    alias: Option<tempfile::TempDir>,
+}
+
+fn profile() -> io::Result<Profile> {
     let data = std::path::absolute(crate::platform::paths::get().data_dir)?;
     fs::create_dir_all(&data)?;
     let home = data.join("runtime");
@@ -117,19 +123,37 @@ fn profile() -> io::Result<(PathBuf, Option<tempfile::TempDir>)> {
     for name in ["instance", "state", "config", "data", "cache"] {
         private_dir(&server.join(name))?;
     }
-    // Keep the same durable profile and lock even if its path exceeds sun_path.
+    let instance = server.join("instance");
+    // Only socket discovery may use a transient name. NUO_HOME participates
+    // in reviewed installation paths and receipts across child restarts.
     #[cfg(unix)]
-    if server.join("instance/server.sock").as_os_str().len() >= 104 {
+    if instance.join("server.sock").as_os_str().len() >= 104 {
         use std::os::unix::fs::PermissionsExt;
+        // Reserve space for the private directory, link and socket name.
+        const SUFFIX: &str = "/nuo-XXXXXX/instance/server.sock";
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain([std::env::temp_dir()])
+            .find(|p| p.is_absolute() && p.as_os_str().len() + SUFFIX.len() < 104 && p.is_dir())
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
         let alias = tempfile::Builder::new()
             .prefix("nuo-")
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")?;
-        let short = alias.path().join("home");
-        std::os::unix::fs::symlink(&home, &short)?;
-        return Ok((short, Some(alias)));
+            .tempdir_in(base)?;
+        let short = alias.path().join("instance");
+        std::os::unix::fs::symlink(&instance, &short)?;
+        return Ok(Profile {
+            home,
+            instance: short,
+            alias: Some(alias),
+        });
     }
-    Ok((home, None))
+    Ok(Profile {
+        home,
+        instance,
+        alias: None,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -154,9 +178,11 @@ fn terminate_on_parent_exit(cmd: &mut Command) {
 impl Companion {
     pub(super) async fn start() -> Result<(Self, Socket, ServerHelloInfo), String> {
         let program = executable()?;
-        let (home, alias) =
-            profile().map_err(|e| format!("Cannot open private runtime profile: {e}"))?;
-        let instance = home.join("nuo-server/instance");
+        let Profile {
+            home,
+            instance,
+            alias,
+        } = profile().map_err(|e| format!("Cannot open private runtime profile: {e}"))?;
         if nuo_host::lock::ProcessLock::is_locked(&instance.join("server.lock")) {
             return Err("A plugin runtime is already using this Desktop profile.".into());
         }
@@ -171,7 +197,12 @@ impl Companion {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         #[cfg(unix)]
-        cmd.env("PATH", "/usr/bin:/bin");
+        {
+            cmd.env("PATH", "/usr/bin:/bin");
+            if alias.is_some() {
+                cmd.arg("--instance-alias").arg(&instance);
+            }
+        }
         #[cfg(target_os = "linux")]
         terminate_on_parent_exit(&mut cmd);
         let (child, tree) = process::spawn_owned(&mut cmd)

@@ -31,6 +31,13 @@ final paths and admit changes via owner IPC. Over WebSocket the catalog
 remains readable and installation is unavailable. Credentials, schedules
 and grants require their own decisions.
 
+A standalone preview may use a different private server process from the
+one that applies the reviewed plan. Keep the same absolute `NUO_HOME` and
+workspace across both launches. On Unix a long socket path can require a
+temporary link to the instance directory. Only IPC uses that link. The
+server checks that the alias resolves to the same directory before taking
+its lock. A temporary path must never enter the installation plan or receipt.
+
 ## Consequences
 
 The review shows individual package permissions, digests and files. Skills
@@ -38,8 +45,8 @@ also expose their instructions and destination. A concurrent change requires
 fresh review. Successfully admitted dependencies survive a later failure.
 The bundle receipt is written last. Forgetting it preserves every member.
 
-Signed revision floors survive client upgrades. Until a compatible index is
-signed, a fresh profile can use a separately pinned offline catalog. An
-existing profile with a signed floor must wait for a compatible signed index.
+Signed revision floors survive client upgrades. A fresh profile can use
+the separately pinned offline catalog. A profile with a signed floor
+refreshes an incompatible index from the signed channel.
 [Release checks](../dev/guides/catalog.md#check-the-public-release) exercise
 installation, restart and the absence of automatically created accounts.

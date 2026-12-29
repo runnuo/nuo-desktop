@@ -1,7 +1,8 @@
 //! Opt-in release smoke test. Use a disposable profile and an explicitly reviewed revision.
 use super::*;
 use crate::platform::paths::TestDesktopPathsGuard;
-use std::sync::Arc;
+use nuo_protocol::{SkillPackagePlan, SkillPackageRequest};
+use std::{fs, path::Path, sync::Arc};
 
 #[tokio::test]
 #[ignore = "requires an approved live Nuo Hub revision, internet and matching private plugin host"]
@@ -23,7 +24,13 @@ async fn pinned_schema3_candidate_installs_into_an_empty_profile() {
 
 async fn verify_installation(public_revision: Option<u64>) {
     let dir = tempfile::tempdir().unwrap();
-    let _guard = TestDesktopPathsGuard::install(dir.path());
+    let root = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("long-profile-".repeat(10));
+    let _guard = TestDesktopPathsGuard::install(&root);
+    let skills = root.join("data/runtime/nuo-server/data/skills");
     let (tx, _rx) = UiSender::channel(1024);
     let wake: WakeFn = Arc::new(|| {});
     let mut manager = BackendManager::new();
@@ -49,6 +56,9 @@ async fn verify_installation(public_revision: Option<u64>) {
             "https://runnuo-hub.github.io/registry/stable/linux-x86_64/"
         );
         assert_eq!(view.version, revision);
+        if revision == 5 {
+            assert_eq!(view.entries.len(), 32);
+        }
         let icons = catalog::listing_artwork(&view)
             .await
             .expect("signed listing artwork");
@@ -71,13 +81,18 @@ async fn verify_installation(public_revision: Option<u64>) {
         }
     }
     assert!(view.entries.iter().any(|e| e.id == "commandcode-goat"));
+    // The first preview and install use separate private runtimes. Force the
+    // Unix socket alias to change between them while the skill path stays fixed.
     let mut entries = view.entries.clone();
     entries.sort_by_key(|entry| match entry.kind {
-        catalog::CatalogKind::Provider => 0,
-        catalog::CatalogKind::Tool => 1,
-        catalog::CatalogKind::Agent => 2,
-        _ => 3,
+        catalog::CatalogKind::Skill => 0,
+        catalog::CatalogKind::Provider => 1,
+        catalog::CatalogKind::Tool => 2,
+        catalog::CatalogKind::Agent => 3,
+        _ => 4,
     });
+    assert_eq!(entries[0].kind, catalog::CatalogKind::Skill);
+    let mut reviewed_skills = vec![];
     let mut rows = vec![];
     for entry in &entries {
         let packages: Vec<_> = view
@@ -96,6 +111,12 @@ async fn verify_installation(public_revision: Option<u64>) {
         else {
             panic!("missing preview")
         };
+        if entry.kind == catalog::CatalogKind::Skill {
+            let skill = plan.items.last().unwrap().skill.as_ref().unwrap();
+            assert_eq!(Path::new(&skill.path), skills.join(&entry.id));
+            assert!(!Path::new(&skill.path).exists());
+            reviewed_skills.push(skill.clone());
+        }
         let op = Operation::Install(packages, Some(plan));
         let Outcome::Installed(installed) = manager
             .discover_op(op, &tx, &wake)
@@ -145,6 +166,26 @@ async fn verify_installation(public_revision: Option<u64>) {
         panic!("catalog missing after restart")
     };
     assert_eq!(view, reopened);
+    let records = manager
+        .package_request(ControlRequest::ManageSkillPackage {
+            request: SkillPackageRequest::List {
+                target: SkillInstallTarget::User,
+            },
+        })
+        .await
+        .unwrap();
+    let receipts: Vec<SkillPackagePlan> = serde_json::from_str(&records).unwrap();
+    assert_eq!(receipts.len(), reviewed_skills.len());
+    for skill in reviewed_skills {
+        let receipt = receipts.iter().find(|r| r.name == skill.name).unwrap();
+        assert_eq!(receipt.path, skill.path);
+        assert_eq!(receipt.digest, skill.digest);
+        assert_eq!(receipt.files, skill.files);
+        assert!(!receipt.modified);
+        let file = skills.join(&skill.name).join("SKILL.md");
+        assert!(file.symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read_to_string(file).unwrap(), skill.instructions);
+    }
     for entry in entries {
         let before = Package::current(&entry, &installed);
         assert_eq!((Package { entry, before }).change(), Ok(Change::Keep));

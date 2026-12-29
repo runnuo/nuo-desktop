@@ -122,8 +122,7 @@ async fn group_draft_waits_for_real_server_membership() {
     use nuo_protocol::{RoomConfig, RoomMember};
     let tmp = tempfile::tempdir().unwrap();
     let _guard = TestDesktopPathsGuard::install(tmp.path());
-    let (home, _alias) = profile().unwrap();
-    let server = home.join("nuo-server");
+    let server = profile().unwrap().home.join("nuo-server");
     fs::write(
         server.join("config/model_providers.toml"),
         r#"version = 1
