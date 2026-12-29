@@ -197,13 +197,12 @@ The screenshots use an offline review catalog with sample accounts.
 shows the full endpoint, publisher, version and requested permissions.
 Expand **Package details** to inspect the package ID and copy the SHA-256 digest.
 
-On Linux x86-64, [Nuo Hub](https://runnuo-hub.github.io/registry/) provides
-a signed catalog. This build requires schema 3. Until a signed schema 3
-release is available, use the offline catalog on a fresh profile. Preserve
-existing profiles and their signed revision records. Use **Refresh catalog** to check for updates. Desktop
-downloads package files when you install them. The optional offline bundle
-has 21 packages for first use. See the [catalog guide](docs/dev/guides/catalog.md)
-for verification and caching.
+On Linux x86-64, [Nuo Hub](https://runnuo-hub.github.io/registry/) catalog
+revision 5 contains 32 packages across all six categories. Desktop verifies
+the signed schema 3 catalog and automatically refreshes an incompatible or
+expired cached copy. Choose **Refresh catalog** to check for updates.
+The optional offline catalog includes 21 packages for first use.
+See the [catalog guide](docs/dev/guides/catalog.md) for verification and caching.
 
 Finish the current turn before installing. A successful first installation
 in **Standalone** switches to **Local plugins** and keeps your new thread
