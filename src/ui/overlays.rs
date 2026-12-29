@@ -718,7 +718,7 @@ fn palette(state: &mut AppState, f: &mut Frame<'_>, input: &Input, actions: &mut
                 ShellCommand::OpenConnection => icons.client,
                 ShellCommand::OpenProviderConnections => icons.plug,
                 ShellCommand::OpenWorkflows => icons.branch,
-                ShellCommand::OpenExtensions => icons.extensions,
+                ShellCommand::OpenMarketplace => icons.extensions,
                 ShellCommand::OpenSkills => icons.book,
                 ShellCommand::OpenPlugins | ShellCommand::OpenMcp => icons.plug,
                 ShellCommand::ToggleFind => icons.search,

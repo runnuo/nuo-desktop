@@ -10,7 +10,7 @@ use optics_app::{ui::key, window::event::KeyPress};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlobalShortcut {
     OpenPalette,
-    OpenExtensions,
+    OpenMarketplace,
     NewThread,
     OpenSettings,
     ToggleSidebar,
@@ -39,7 +39,7 @@ pub fn classify(press: KeyPress) -> Option<GlobalShortcut> {
     let key = char::from_u32(press.key as u32)?;
     match (press.alt, press.shift, key) {
         (true, false, 'b') | (false, true, 'b') => Some(GlobalShortcut::ToggleInspector),
-        (false, true, 'x' | 'X') => Some(GlobalShortcut::OpenExtensions),
+        (false, true, 'x' | 'X') => Some(GlobalShortcut::OpenMarketplace),
         (false, true, 't') => Some(GlobalShortcut::ReopenClosedTab),
         (false, false, 'k') => Some(GlobalShortcut::OpenPalette),
         (false, false, 'n') => Some(GlobalShortcut::NewThread),
@@ -105,7 +105,7 @@ mod tests {
                 shift: true,
                 ..ctrl(key as i32)
             };
-            assert_eq!(classify(press), Some(GlobalShortcut::OpenExtensions));
+            assert_eq!(classify(press), Some(GlobalShortcut::OpenMarketplace));
             assert_eq!(
                 classify(KeyPress {
                     repeat: true,

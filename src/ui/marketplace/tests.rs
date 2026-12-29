@@ -23,7 +23,7 @@ fn catalog() -> AppState {
             false,
         ),
         ("web", "Web search", Filter::Tools, true),
-        ("scenario/developer", "Development", Filter::Scenarios, true),
+        ("developer", "Software Developer", Filter::Agents, false),
     ]
     .into_iter()
     .map(|(id, name, filter, installed)| Item {
@@ -84,7 +84,7 @@ fn home_focuses_search_and_enter_only_reviews_a_unique_enabled_match() {
 }
 
 #[test]
-fn installed_excludes_scenarios_and_empty_search_can_reset_both_filters() {
+fn installed_excludes_available_agents_and_empty_search_can_reset_both_filters() {
     let mut ui = Ui::headless().unwrap();
     let mut state = catalog();
     navigate(
@@ -97,7 +97,7 @@ fn installed_excludes_scenarios_and_empty_search_can_reset_both_filters() {
     assert!(frame(&mut ui, &mut state, &input).is_empty());
     let nodes = ui.snapshot().unwrap().accessibility_nodes();
     let has = |name| nodes.iter().any(|n| n.name.as_deref() == Some(name));
-    assert!(has("Web search") && !has("Development") && !has("Command Code GOAT"));
+    assert!(has("Web search") && !has("Software Developer") && !has("Command Code GOAT"));
 
     state.discover.query.set("GOAT");
     navigate(
@@ -109,10 +109,8 @@ fn installed_excludes_scenarios_and_empty_search_can_reset_both_filters() {
     assert!(state.discover.query.as_str().is_empty());
     assert_eq!(state.discover.filter, Filter::All);
     assert_eq!(
-        click_named(&mut ui, &mut state, "Development"),
-        [UserAction::Discover(Action::Review(
-            "scenario/developer".into()
-        ))]
+        click_named(&mut ui, &mut state, "Software Developer"),
+        [UserAction::Discover(Action::Review("developer".into()))]
     );
 }
 
@@ -144,7 +142,8 @@ fn catalog_controls_stay_accessible_as_cards_reflow() {
             "Tools",
             "Agents",
             "Workflows",
-            "Scenarios",
+            "Skills",
+            "Bundles",
             "Installed",
         ] {
             let b = button(label);
@@ -156,7 +155,7 @@ fn catalog_controls_stay_accessible_as_cards_reflow() {
             assert!(first.y + first.h <= second.y);
         } else {
             assert!(first.x + first.w <= second.x);
-            assert!(button("Development").y < first.y);
+            assert!(button("Software Developer").y >= first.y + first.h);
         }
     }
 }

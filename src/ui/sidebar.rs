@@ -60,7 +60,7 @@ pub fn build(
             }
             if nav_row(
                 f,
-                "sidebar_extensions",
+                "sidebar_marketplace",
                 icons.extensions,
                 DiscoverPage::Marketplace.label(),
                 page == Some(DiscoverPage::Marketplace),

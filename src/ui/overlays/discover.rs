@@ -1,4 +1,4 @@
-//! Discover extensions, review exact packages and connect a provider.
+//! Discover packages, review exact packages and connect a provider.
 
 mod accounts;
 mod review;
@@ -30,7 +30,7 @@ pub(super) fn show(
         Step::PickModel => ("Choose a model", "Loading connections…"),
         Step::Rename => ("Rename connection", "Renaming connection…"),
         Step::Delete => ("Delete connection?", "Deleting connection…"),
-        Step::Review if !state.supports_extension_install() => ("Package details", "Loading…"),
+        Step::Review if !state.supports_package_install() => ("Package details", "Loading…"),
         Step::Review if state.discover.can_connect_provider() => {
             ("Add connection", "Checking connections…")
         }
@@ -163,7 +163,7 @@ pub(super) fn show(
 }
 
 fn scope(state: &AppState) -> &'static str {
-    if let Some(message) = state.extension_install_blocker() {
+    if let Some(message) = state.package_install_blocker() {
         message
     } else if state.managed {
         "Desktop’s private local server keeps its own thread history."
@@ -257,7 +257,7 @@ fn review_label<'a>(selected: Option<&'a DiscoverItem>, packages: &[DiscoverItem
     if !packages.is_empty() && packages.iter().all(|p| p.status == "Installed") {
         match selected.map(|s| s.filter) {
             Some(Filter::Providers) => return "Add connection",
-            Some(Filter::Agents | Filter::Scenarios) => return "Use agent",
+            Some(Filter::Agents) => return "Use agent",
             _ => {}
         }
     }
@@ -273,10 +273,10 @@ fn connect(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction
             let Some(item) = &state.discover.selected else { return; };
             review::provider_header(f, state, item, width - 12.);
             if accounts::name_field(&mut state.discover, f) {
-                f.focus("extension_key");
+                f.focus("provider_api_key");
             }
             f.text("API key").size(text::UI).weight(560.).color(p.text).show();
-            submit = f.field("extension_key", &mut state.discover.key)
+            submit = f.field("provider_api_key", &mut state.discover.key)
                 .password(true)
                 .placeholder("Enter your API key")
                 .style(field_style(&p))
@@ -517,10 +517,10 @@ mod tests {
     }
 
     #[test]
-    fn installed_scenario_still_requires_approval_for_new_or_updated_dependencies() {
-        let mut scenario = package("scenario/demo");
-        scenario.filter = Filter::Scenarios;
-        scenario.status = "Installed".into();
+    fn installed_agent_still_requires_approval_for_new_or_updated_dependencies() {
+        let mut agent = package("demo");
+        agent.filter = Filter::Agents;
+        agent.status = "Installed".into();
         let mut required = package("tool");
         required.filter = Filter::Tools;
         for (status, expected) in [
@@ -531,7 +531,7 @@ mod tests {
         ] {
             required.status = status.into();
             assert_eq!(
-                review_label(Some(&scenario), &[required.clone(), scenario.clone()]),
+                review_label(Some(&agent), &[required.clone(), agent.clone()]),
                 expected
             );
         }
@@ -598,14 +598,14 @@ mod tests {
     }
 
     #[test]
-    fn scenario_shows_source_and_the_current_package_during_each_install_phase() {
+    fn agent_shows_source_and_the_current_package_during_each_install_phase() {
         use crate::state::discover::InstallProgress;
         let mut ui = Ui::headless().unwrap();
         let mut state = local();
         state.discover.step = Step::Review;
         state.discover.selected = Some(DiscoverItem {
-            filter: Filter::Scenarios,
-            ..package("scenario/developer")
+            filter: Filter::Agents,
+            ..package("developer")
         });
         state.discover.source = "Nuo Hub · Signed catalog · Revision 2".into();
         state.discover.review = vec![package("web"), package("developer")];

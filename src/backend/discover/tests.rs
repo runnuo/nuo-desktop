@@ -149,7 +149,7 @@ impl Harness {
 
 #[tokio::test]
 #[ignore = "requires a matching built server and the pinned local catalog"]
-async fn private_goat_onboarding_and_developer_scenario() {
+async fn private_goat_onboarding_and_developer_agent() {
     // Keep the profile and its native binaries on the bundle's filesystem.
     // This scenario must also work when the system temp volume is full.
     let dir = tempfile::tempdir_in(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))
@@ -221,8 +221,7 @@ async fn private_goat_onboarding_and_developer_scenario() {
         .await;
     assert_eq!(h.state.discover.step, DiscoverStep::Connect);
     h.action(DiscoverAction::Back).await;
-    h.action(DiscoverAction::Review("scenario/developer".into()))
-        .await;
+    h.action(DiscoverAction::Review("developer".into())).await;
     assert_eq!(h.state.discover.review.len(), 4);
     h.action(DiscoverAction::ConfirmReview).await;
     let expected: Vec<_> = [InstallPhase::Preparing, InstallPhase::Installing]

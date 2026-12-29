@@ -1,4 +1,4 @@
-//! The extension catalog is a workbench destination. Review and authorization
+//! The package catalog is a workbench destination. Review and authorization
 //! stay in the same modal flow as provider setup from the composer.
 use super::{
     icons::IconSet,
@@ -8,13 +8,11 @@ use super::{
 };
 use crate::state::{
     AppState, UserAction,
-    discover::{
-        DiscoverAction as Action, DiscoverFilter as Filter, DiscoverItem as Item, package_id,
-    },
+    discover::{DiscoverAction as Action, DiscoverFilter as Filter, DiscoverItem as Item},
 };
 use optics_app::ui::{Align, Color, Frame, IconId, Insets, Style};
 
-const CATEGORIES: [Filter; 9] = [
+const CATEGORIES: [Filter; 8] = [
     Filter::All,
     Filter::Providers,
     Filter::Tools,
@@ -22,7 +20,6 @@ const CATEGORIES: [Filter; 9] = [
     Filter::Workflows,
     Filter::Skills,
     Filter::Bundles,
-    Filter::Scenarios,
     Filter::Installed,
 ];
 
@@ -35,15 +32,14 @@ fn category(filter: Filter) -> &'static str {
         Filter::Workflows => "Workflows",
         Filter::Skills => "Skills",
         Filter::Bundles => "Bundles",
-        Filter::Scenarios => "Scenarios",
         Filter::Installed => "Installed",
     }
 }
 
 fn matches(item: &Item, filter: Filter, query: &str) -> bool {
     let category = match filter {
-        Filter::All => item.filter != Filter::Scenarios || !query.is_empty(),
-        Filter::Installed => item.filter != Filter::Scenarios && item.installed,
+        Filter::All => true,
+        Filter::Installed => item.installed,
         other => other == item.filter,
     };
     category
@@ -126,9 +122,6 @@ fn results(
                         .wrap(true)
                         .show();
                 }
-                if d.filter == Filter::All && query.is_empty() {
-                    scenarios(state, f, actions, p, available);
-                }
                 if items.is_empty() {
                     if d.error.is_none() {
                         empty(state, f, actions, p);
@@ -180,7 +173,7 @@ fn status(state: &AppState, f: &mut Frame<'_>, p: &Palette) {
                 .size(text::SMALL)
                 .color(p.muted)
                 .show();
-        } else if !state.supports_extension_install() {
+        } else if !state.supports_package_install() {
             f.text("Browse only")
                 .size(text::SMALL)
                 .color(p.muted)
@@ -255,74 +248,8 @@ fn section(f: &mut Frame<'_>, p: &Palette, label: &str, count: usize) {
     });
 }
 
-fn scenarios(
-    state: &AppState,
-    f: &mut Frame<'_>,
-    actions: &mut Vec<UserAction>,
-    p: &Palette,
-    space: f32,
-) {
-    let d = &state.discover;
-    let scenes = d
-        .items
-        .iter()
-        .filter(|item| item.filter == Filter::Scenarios)
-        .collect::<Vec<_>>();
-    if scenes.is_empty() || space < 710. {
-        return;
-    }
-    section(f, p, "Get started", 0);
-    f.grid(scenes.len() as u32)
-        .gap(12.)
-        .align(Align::Stretch)
-        .show(|f| {
-            for item in scenes {
-                let count = d.scenario_tools(&item.id);
-                let subtitle = format!(
-                    "Agent + {count} {}",
-                    if count == 1 { "tool" } else { "tools" }
-                );
-                let (row, ()) = f
-                    .row()
-                    .id_label(&item.id, &item.name)
-                    .gap(12.)
-                    .items_center()
-                    .padding_xy(14., 16.)
-                    .bg(p.layer1)
-                    .corner_radii(14.)
-                    .disabled(!(item.enabled || item.installed) || d.busy)
-                    .style(
-                        Style::new()
-                            .with_bg_hover(p.layer2)
-                            .with_bg_pressed(p.pressed),
-                    )
-                    .show(|f| {
-                        badge(f, state, p, item, if space >= 860. { 50. } else { 40. });
-                        f.column().flex(1.).items_stretch().gap(4.).show(|f| {
-                            f.text(&item.name)
-                                .size(text::UI)
-                                .weight(600.)
-                                .color(p.text)
-                                .ellipsis()
-                                .show();
-                            f.text(&subtitle)
-                                .size(text::SMALL)
-                                .color(p.muted)
-                                .ellipsis()
-                                .show();
-                        });
-                        glyph(f, state.icons.right, 14., p.icon_muted);
-                    });
-                if row.clicked {
-                    actions.push(open_item(item));
-                }
-            }
-        });
-    f.spacer(1.);
-}
-
 pub(super) fn badge(f: &mut Frame<'_>, state: &AppState, p: &Palette, item: &Item, size: f32) {
-    if !state.listing_images.paint(f, package_id(&item.id), size) {
+    if !state.listing_images.paint(f, &item.id, size) {
         category_badge(f, state.icons, p, item.filter, size);
     }
 }
@@ -337,7 +264,9 @@ pub(super) fn category_badge(
     let (icon, tint) = match filter {
         Filter::Providers => (icons.model, p.accent),
         Filter::Tools => (icons.terminal, p.success),
-        Filter::Agents | Filter::Scenarios => (icons.sparkles, p.warning),
+        Filter::Agents => (icons.sparkles, p.warning),
+        Filter::Skills => (icons.book, p.success),
+        Filter::Bundles => (icons.layers, p.warning),
         _ => (icons.branch, p.accent),
     };
     f.row()
@@ -373,7 +302,6 @@ fn listing(
         Filter::Agents => "Agent",
         Filter::Skills => "Skill",
         Filter::Bundles => "Bundle",
-        Filter::Scenarios => "Scenario",
         _ => "Workflow",
     };
     let provider = item.filter == Filter::Providers;
@@ -401,7 +329,7 @@ fn listing(
     let compact = space < 365.;
     let cta = if !item.enabled && item.installed {
         "Manage"
-    } else if item.enabled && !state.supports_extension_install() {
+    } else if item.enabled && !state.supports_package_install() {
         "Details"
     } else {
         &item.cta
@@ -443,7 +371,7 @@ fn listing(
                     .show();
             });
             f.action(cta)
-                .id("review_extension")
+                .id("review_package")
                 .height(31.)
                 .disabled(!enabled)
                 .style(

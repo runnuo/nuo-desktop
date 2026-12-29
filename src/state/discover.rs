@@ -1,4 +1,4 @@
-//! Workspace navigation, extension discovery and provider setup.
+//! Workspace navigation, package discovery and provider setup.
 mod connections;
 use super::{ActiveBackendKind, AppState, BackendCmd, ProviderKey, TextBuf, UserAction};
 use crate::backend::catalog::{Catalog, CatalogKind, Entry};
@@ -18,7 +18,6 @@ pub enum DiscoverFilter {
     Workflows,
     Skills,
     Bundles,
-    Scenarios,
     Installed,
 }
 
@@ -117,11 +116,6 @@ pub struct DiscoverItem {
     pub enabled: bool,
     pub installed: bool,
     pub can_connect: bool,
-}
-
-/// A scenario is a shortcut to an agent. Review and artwork use the same package.
-pub(crate) fn package_id(listing_id: &str) -> &str {
-    listing_id.strip_prefix("scenario/").unwrap_or(listing_id)
 }
 
 pub struct LoginPrompt {
@@ -332,26 +326,6 @@ impl Listing for Package {
     }
 }
 
-// A scenario is a view of an agent plus its declared dependencies. All
-// packages are reviewed together, including native tools and their grants.
-const SCENARIOS: &[(&str, &str, &str)] = &[
-    (
-        "developer",
-        "Development",
-        "Edit files, search code, run commands and browse the web.",
-    ),
-    (
-        "operator",
-        "System administration",
-        "Inspect and manage systems. This agent can operate outside the workspace.",
-    ),
-    (
-        "philosophist",
-        "Philosophy research",
-        "Explore a local corpus and look up web sources.",
-    ),
-];
-
 impl Discover {
     pub(super) fn accept_artwork(
         &mut self,
@@ -365,13 +339,6 @@ impl Discover {
         {
             self.artwork = Some(icons);
         }
-    }
-
-    pub fn scenario_tools(&self, id: &str) -> usize {
-        self.catalog
-            .as_ref()
-            .and_then(|c| c.entries.iter().find(|e| e.id == package_id(id)))
-            .map_or(0, |e| e.dependencies.len())
     }
 
     pub fn active(&self) -> bool {
@@ -476,24 +443,6 @@ impl Discover {
                 .item()
             })
             .collect();
-        for (id, name, description) in SCENARIOS {
-            if let Some(agent) = self
-                .items
-                .iter()
-                .find(|p| p.id == *id && p.filter == DiscoverFilter::Agents)
-                .cloned()
-            {
-                self.items.push(DiscoverItem {
-                    id: format!("scenario/{id}"),
-                    name: (*name).into(),
-                    description: (*description).into(),
-                    filter: DiscoverFilter::Scenarios,
-                    ..agent
-                });
-            }
-        }
-        self.items
-            .sort_by_key(|item| (item.id != "commandcode-goat", item.name.to_lowercase()));
         self.installed = installed;
     }
 
@@ -528,7 +477,7 @@ impl Discover {
             .ok_or("Package unavailable. Refresh the catalog.")?;
         let catalog = self.catalog.as_ref().ok_or("Open Marketplace first.")?;
         let plan: Vec<_> = catalog
-            .resolve(package_id(id))?
+            .resolve(id)?
             .into_iter()
             .map(|entry| Package {
                 entry: entry.clone(),
@@ -573,12 +522,12 @@ impl AppState {
         )
     }
 
-    pub fn supports_extension_install(&self) -> bool {
+    pub fn supports_package_install(&self) -> bool {
         self.is_local() || self.active_kind() == Some(ActiveBackendKind::LocalDaemon)
     }
 
-    pub fn extension_install_blocker(&self) -> Option<&'static str> {
-        if !self.supports_extension_install() {
+    pub fn package_install_blocker(&self) -> Option<&'static str> {
+        if !self.supports_package_install() {
             Some("Use Standalone or a local Socket connection to install packages.")
         } else if !self.is_idle() || self.session.first_prompt.is_some() {
             Some("Finish the current turn before installing packages.")
@@ -667,7 +616,7 @@ pub fn apply(state: &mut AppState, action: DiscoverAction) -> Vec<BackendCmd> {
     }
     let owner = state.active_kind() == Some(ActiveBackendKind::LocalDaemon);
     let workflows = state.supports_workflows();
-    let blocker = state.extension_install_blocker();
+    let blocker = state.package_install_blocker();
     let connection_blocker =
         blocker.map(|_| "Finish the current turn before changing connections.");
     let d = &mut state.discover;
@@ -747,7 +696,7 @@ pub fn apply(state: &mut AppState, action: DiscoverAction) -> Vec<BackendCmd> {
                 state,
                 UserAction::OpenPluginTab(super::PluginTab::Server),
             );
-            state.plugin_search_buf.set(package_id(&id));
+            state.plugin_search_buf.set(&id);
             return commands;
         }
         A::Review(id) if d.step == DiscoverStep::Browse => {

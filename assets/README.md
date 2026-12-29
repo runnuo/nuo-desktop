@@ -6,11 +6,15 @@
 
 <img src="icons/standalone.svg" width="48" height="48" alt="Standalone"> <img src="icons/client.svg" width="48" height="48" alt="Client">
 
-## Extension icons
+## Marketplace icons
 
-The [Extensions button](icons/extensions.svg) is a workbench control. Each extension maintains its own listing icon in its [Nuo Hub distribution repository](https://github.com/runnuo-hub/hub). To change one, update the recipe's `icon.png` and `metainfo.toml` and submit them for review. The same image appears in the catalog, package review and provider setup. Scenario shortcuts use their agent's icon.
-
-Desktop loads [verified artwork](../docs/dev/guides/catalog.md#listing-icons) at runtime. The built-in library supplies generic category symbols while images are unavailable. Keep extension artwork and per-package mappings out of the workbench assets.
+The [Marketplace button](icons/extensions.svg) is a workbench control. Each
+package can include its own icon in the verified file inventory. An optional
+[Nuo Hub listing](https://github.com/runnuo-hub/hub) can supply reviewed
+artwork using `icon.png` and `metainfo.toml` when the package has no icon.
+Desktop loads [verified artwork](../docs/dev/guides/catalog.md#listing-icons)
+at runtime and uses generic category symbols while images are unavailable.
+Keep per-package artwork and mappings out of the workbench assets.
 
 ## Control library
 

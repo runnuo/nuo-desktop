@@ -65,6 +65,15 @@ compact 28px rows, and a unified composer card with anchored suggestions.
    `Band::Popup` placed above the composer using the previous frame's anchor,
    so opening the popup never reflows the transcript. `Enter` sends/queues,
    `Shift+Enter` inserts a newline, `Ctrl/Cmd+Enter` is the alternate send.
+   The dock owns the viewport budget of a pending question. Bound the
+   scrollable body to 45% of the available window height and keep the
+   heading and submit row outside it. Short requests use their intrinsic
+   height. The [interaction test](../../src/ui/mod.rs) scrolls to the last
+   option, selects it and checks that submission stays in place.
+   Optics owns composition geometry for all text fields. Use the same
+   shaped layout for caret, IME anchor and underlines as specified in
+   [Optics ADR-0234](https://github.com/ming2k/optics/blob/v0.0.137/docs/adr/0234-composed-text-geometry.md).
+   A per-field offset would depend on the font, script, wrap and selection.
 6. **Dialogs and panels**:
    Settings uses a two-column layout (156px category nav + scroll content),
    model picker/connections/plugins use compact rows and inline metadata, and

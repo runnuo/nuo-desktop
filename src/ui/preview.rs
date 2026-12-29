@@ -33,6 +33,7 @@ fn capture_workbench() {
         "websocket",
         "session",
         "transcript",
+        "question",
         "compact",
         "plugins",
         "workflows",
@@ -50,12 +51,20 @@ fn capture_workbench() {
                 .unwrap()
         });
     if let Some(catalog) = &catalog {
-        pages.push("discover");
+        pages.extend(["marketplace", "providers", "skills"]);
+        if catalog
+            .entries
+            .iter()
+            .any(|entry| entry.kind == crate::backend::catalog::CatalogKind::Bundle)
+        {
+            pages.push("bundles");
+        }
         if catalog.entries.iter().any(|e| e.id == "commandcode-goat") {
             pages.extend([
-                "discover-review",
-                "discover-key",
-                "discover-models",
+                "package-review",
+                "installed-providers",
+                "add-connection",
+                "connection-group",
                 "connections",
                 "connection-picker",
             ]);
@@ -180,7 +189,19 @@ fn capture_workbench() {
                 crate::state::reducer::apply_action(&mut state, UserAction::SubmitDraft);
             }
         }
-        if name.starts_with("discover") || matches!(name, "connections" | "connection-picker") {
+        if matches!(
+            name,
+            "marketplace"
+                | "providers"
+                | "skills"
+                | "bundles"
+                | "package-review"
+                | "installed-providers"
+                | "add-connection"
+                | "connection-group"
+                | "connections"
+                | "connection-picker"
+        ) {
             discover_page(&mut state, name, catalog.as_ref().unwrap());
         } else if name == "workflows" {
             use crate::state::{discover::DiscoverAction, reducer};
@@ -226,6 +247,48 @@ fn capture_workbench() {
         }
         if name == "delete-session" {
             state.pending_delete = Some("0".into());
+        }
+        if name == "question" {
+            use crate::state::PendingQuestion;
+            use nuo_protocol::{UserQuestion, UserQuestionOption, UserQuestionRequest};
+            state.session.thread_id = Some("0".into());
+            state.tabs.focus("0", Some("Review search changes"));
+            state.session.pending_question = Some(PendingQuestion::new(
+                "0".into(),
+                UserQuestionRequest {
+                    id: "scope".into(),
+                    origin: None,
+                    questions: [
+                        "Search results",
+                        "Index updates",
+                        "Keyboard navigation",
+                        "Performance",
+                    ]
+                    .map(|topic| UserQuestion {
+                        header: Some(topic.into()),
+                        question: format!("How should the review cover {}?", topic.to_lowercase()),
+                        multi_select: false,
+                        options: [
+                            (
+                                "Run targeted tests",
+                                "Check existing behavior with a small set of examples.",
+                            ),
+                            (
+                                "Review implementation",
+                                "Read the related code and flag risks in the changes.",
+                            ),
+                            ("Do both", "Include evidence from the tests in the review."),
+                            ("Skip this area", "Leave it out of the current review."),
+                        ]
+                        .map(|(label, description)| UserQuestionOption {
+                            label: label.into(),
+                            description: Some(description.into()),
+                        })
+                        .into(),
+                    })
+                    .into(),
+                },
+            ));
         }
         if name == "transcript" {
             state.connection = ConnectionState::Ready {
@@ -418,7 +481,7 @@ fn capture_workbench() {
 }
 
 // Render the bundled package metadata. Simulate server replies locally so
-// taking screenshots never installs extensions, saves keys or contacts a provider.
+// taking screenshots never installs packages, saves keys or contacts a provider.
 fn discover_page(state: &mut AppState, name: &str, catalog: &crate::backend::catalog::Catalog) {
     use crate::state::discover::{
         ConnectionInfo, ConnectionList, DiscoverAction as Action, DiscoverFilter, DiscoverStep,
@@ -442,19 +505,22 @@ fn discover_page(state: &mut AppState, name: &str, catalog: &crate::backend::cat
         )
     }
 
-    let open = if name == "discover" {
-        Action::Open(DiscoverFilter::All)
-    } else {
-        Action::Goat
+    let open = match name {
+        "marketplace" => Action::Open(DiscoverFilter::All),
+        "providers" => Action::Open(DiscoverFilter::Providers),
+        "skills" => Action::Open(DiscoverFilter::Skills),
+        "bundles" => Action::Open(DiscoverFilter::Bundles),
+        _ => Action::Goat,
     };
+    let browsing = matches!(open, Action::Open(_));
     let browse = reducer::apply_action(state, UserAction::Discover(open));
     reply(state, browse, Outcome::Browse(catalog.clone(), Vec::new()));
-    if name == "discover" {
+    if browsing {
         assert_eq!(state.discover.step, DiscoverStep::Browse);
         return;
     }
     assert_eq!(state.discover.step, DiscoverStep::Review);
-    if name == "discover-review" {
+    if name == "package-review" {
         return;
     }
     let install = reducer::apply_action(state, UserAction::Discover(Action::ConfirmReview));
@@ -475,7 +541,14 @@ fn discover_page(state: &mut AppState, name: &str, catalog: &crate::backend::cat
     );
     assert!(matches!(commands.as_slice(), [BackendCmd::RefreshPlugins]));
     assert_eq!(state.discover.step, DiscoverStep::Browse);
-    if name == "discover-key" {
+    if name == "installed-providers" {
+        reducer::apply_action(
+            state,
+            UserAction::Discover(Action::Filter(DiscoverFilter::Installed)),
+        );
+        return;
+    }
+    if name == "add-connection" {
         let inspect = reducer::apply_action(
             state,
             UserAction::Discover(Action::Review(entry.id.clone())),
@@ -524,7 +597,7 @@ fn discover_page(state: &mut AppState, name: &str, catalog: &crate::backend::cat
             ..Default::default()
         }),
     );
-    if name == "discover-models" {
+    if name == "connection-group" {
         reducer::apply_action(
             state,
             UserAction::Discover(Action::Account("Personal".into())),

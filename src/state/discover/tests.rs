@@ -486,7 +486,7 @@ fn marketplace_navigation_preserves_the_thread_and_ignores_late_results() {
     state.session.thread_id = Some("active".into());
     state.tabs.focus("active", Some("My thread"));
     state.composer_buf.set("Unsent follow-up");
-    let open = || UserAction::RunCommand(ShellCommand::OpenExtensions);
+    let open = || UserAction::RunCommand(ShellCommand::OpenMarketplace);
     assert!(matches!(
         apply_action(&mut state, open()).as_slice(),
         [BackendCmd::Discover(_)]

@@ -307,7 +307,7 @@ pub enum ShellCommand {
     OpenConnection,
     OpenProviderConnections,
     OpenWorkflows,
-    OpenExtensions,
+    OpenMarketplace,
     OpenPlugins,
     OpenMcp,
     OpenSkills,
@@ -336,7 +336,7 @@ impl ShellCommand {
             Self::OpenConnection => "Run mode and servers".to_string(),
             Self::OpenProviderConnections => "Connections".to_string(),
             Self::OpenWorkflows => "Workflows".to_string(),
-            Self::OpenExtensions => "Browse marketplace".to_string(),
+            Self::OpenMarketplace => "Browse marketplace".to_string(),
             Self::OpenPlugins => "Open plugins".to_string(),
             Self::OpenSkills => "Skills".to_string(),
             Self::OpenMcp => "MCP servers".to_string(),
@@ -357,7 +357,7 @@ impl ShellCommand {
     pub fn hint(&self) -> Option<&'static str> {
         match self {
             Self::NewThread => Some("Ctrl+N"),
-            Self::OpenExtensions => Some("Ctrl+Shift+X"),
+            Self::OpenMarketplace => Some("Ctrl+Shift+X"),
             Self::ToggleSidebar => Some("Ctrl+B"),
             Self::ToggleInspector => Some("Ctrl+Alt+B"),
             Self::OpenSettings => Some("Ctrl+,"),

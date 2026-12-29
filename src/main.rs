@@ -129,8 +129,8 @@ fn init_tracing() {
 
 fn shortcut_action(state: &AppState, shortcut: GlobalShortcut) -> Option<UserAction> {
     match shortcut {
-        GlobalShortcut::OpenExtensions => {
-            Some(UserAction::RunCommand(ShellCommand::OpenExtensions))
+        GlobalShortcut::OpenMarketplace => {
+            Some(UserAction::RunCommand(ShellCommand::OpenMarketplace))
         }
         GlobalShortcut::OpenPalette => Some(UserAction::OpenPalette),
         GlobalShortcut::NewThread => Some(UserAction::CreateThread),

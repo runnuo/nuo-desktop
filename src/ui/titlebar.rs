@@ -90,7 +90,7 @@ pub fn build(
                         {
                             actions.push(UserAction::CreateThread);
                         }
-                        if f.icon_action("title_extensions", icons.extensions)
+                        if f.icon_action("title_marketplace", icons.extensions)
                             .active(state.discover.page() == Some(DiscoverPage::Marketplace))
                             .size(30., 30.)
                             .tooltip("Marketplace (Ctrl+Shift+X)")

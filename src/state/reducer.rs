@@ -250,7 +250,7 @@ fn open_local_slash(state: &mut AppState, word: &str, args: &str) -> Option<Vec<
             }
             return Some(commands);
         }
-        "extensions" | "marketplace" => ShellCommand::OpenExtensions,
+        "marketplace" => ShellCommand::OpenMarketplace,
         "plugins" => ShellCommand::OpenPlugins,
         "connections" => ShellCommand::OpenProviderConnections,
         "workflows" if state.supports_workflows() => ShellCommand::OpenWorkflows,
@@ -1783,7 +1783,7 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
                 ShellCommand::OpenConnection => {
                     apply_action(state, UserAction::ToggleConnectionPanel)
                 }
-                ShellCommand::OpenExtensions => {
+                ShellCommand::OpenMarketplace => {
                     super::discover::apply(state, super::discover::DiscoverAction::Resume)
                 }
                 ShellCommand::OpenPlugins => apply_action(state, UserAction::TogglePluginsDrawer),
@@ -2013,7 +2013,7 @@ pub fn palette_commands(state: &AppState) -> Vec<ShellCommand> {
         ShellCommand::OpenSettings,
         ShellCommand::OpenConnection,
         ShellCommand::OpenProviderConnections,
-        ShellCommand::OpenExtensions,
+        ShellCommand::OpenMarketplace,
         ShellCommand::OpenPlugins,
         ShellCommand::ToggleSidebar,
         ShellCommand::ToggleInspector,

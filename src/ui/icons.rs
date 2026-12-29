@@ -54,7 +54,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(
             files, controls,
-            "Keep extension artwork in its distribution repository"
+            "Keep package artwork with the package or its Hub listing"
         );
     }
 

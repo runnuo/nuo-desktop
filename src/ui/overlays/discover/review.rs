@@ -17,7 +17,7 @@ pub(super) fn show(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAc
     let selected = d.selected.as_ref();
     let icons = state.icons;
     let p = theme::palette(f);
-    let multi = d.review.len() > 1 || selected.is_some_and(|i| i.filter == Filter::Scenarios);
+    let multi = d.review.len() > 1;
     if let Some(item) = selected.filter(|_| multi) {
         f.row().items_center().gap(12.).show(|f| {
             badge(f, state, &p, item, 44.);
@@ -117,7 +117,7 @@ pub(super) fn show(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAc
                 }
             });
     });
-    let blocked = state.extension_install_blocker().is_some();
+    let blocked = state.package_install_blocker().is_some();
     let color = if blocked { p.warning } else { p.muted };
     f.row().items_center().gap(9.).show(|f| {
         glyph(f, icons.client, 16., color);

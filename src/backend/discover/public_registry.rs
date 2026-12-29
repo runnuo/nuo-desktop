@@ -10,6 +10,18 @@ async fn signed_https_release_installs_into_an_empty_profile() {
         .expect("set NUO_TEST_PUBLIC_REGISTRY to the approved release revision")
         .parse::<u64>()
         .expect("specify the approved revision");
+    verify_installation(Some(revision)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a reviewed offline catalog with all six package kinds and a private plugin host"]
+async fn pinned_schema3_candidate_installs_into_an_empty_profile() {
+    std::env::var_os("NUO_TEST_CATALOG_DIR").expect("provide a reviewed offline catalog");
+    std::env::var("NUO_TEST_CATALOG_SHA256").expect("provide its independently verified digest");
+    verify_installation(None).await;
+}
+
+async fn verify_installation(public_revision: Option<u64>) {
     let dir = tempfile::tempdir().unwrap();
     let _guard = TestDesktopPathsGuard::install(dir.path());
     let (tx, _rx) = UiSender::channel(1024);
@@ -20,27 +32,44 @@ async fn signed_https_release_installs_into_an_empty_profile() {
         .await
         .unwrap();
     // Exercise the same automatic fetch as Connect provider before forcing
-    // a refresh. An offline fallback cannot satisfy either assertion.
+    // a refresh. Check the origin separately so fallback cannot pass the live test.
     let initial = catalog::load(false).await.unwrap();
-    assert_eq!(initial.version, revision);
     let Outcome::Browse(view, installed) = manager
         .discover_op(Operation::Browse { refresh: true }, &tx, &wake)
         .await
         .unwrap()
     else {
-        panic!("expected the signed catalog")
+        panic!("expected a catalog")
     };
     assert!(installed.is_empty());
     assert_eq!(initial, view);
-    assert_eq!(
-        view.source,
-        "https://runnuo-hub.github.io/registry/stable/linux-x86_64/"
-    );
-    assert_eq!(view.version, revision);
-    let icons = catalog::listing_artwork(&view)
-        .await
-        .expect("signed listing artwork");
-    assert_eq!(icons.catalog_sha256, view.index_digest);
+    if let Some(revision) = public_revision {
+        assert_eq!(
+            view.source,
+            "https://runnuo-hub.github.io/registry/stable/linux-x86_64/"
+        );
+        assert_eq!(view.version, revision);
+        let icons = catalog::listing_artwork(&view)
+            .await
+            .expect("signed listing artwork");
+        assert_eq!(icons.catalog_sha256, view.index_digest);
+    } else {
+        assert_eq!(view.source, "Bundled");
+        assert_eq!(view.version, 1);
+        for kind in [
+            catalog::CatalogKind::Provider,
+            catalog::CatalogKind::Tool,
+            catalog::CatalogKind::Agent,
+            catalog::CatalogKind::Workflow,
+            catalog::CatalogKind::Skill,
+            catalog::CatalogKind::Bundle,
+        ] {
+            assert!(
+                view.entries.iter().any(|e| e.kind == kind),
+                "missing {kind:?}"
+            );
+        }
+    }
     assert!(view.entries.iter().any(|e| e.id == "commandcode-goat"));
     let mut entries = view.entries.clone();
     entries.sort_by_key(|entry| match entry.kind {
@@ -88,8 +117,8 @@ async fn signed_https_release_installs_into_an_empty_profile() {
             entry.id
         );
         println!(
-            "Verified {} {} from the signed HTTPS release",
-            entry.id, entry.version
+            "Verified {} {} from {}",
+            entry.id, entry.version, view.source
         );
     }
     let Outcome::Connections(connections) = manager

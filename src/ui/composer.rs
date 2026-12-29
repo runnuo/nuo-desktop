@@ -18,7 +18,7 @@ const BUILTIN_SLASH: &[(&str, &str)] = &[
     ("model", "Switch the active model"),
     ("skills", "Browse and insert skills"),
     ("mcp", "Browse MCP servers and tools"),
-    ("extensions", "Browse the extension marketplace"),
+    ("marketplace", "Browse and install packages"),
     ("plugins", "Manage plugins"),
     ("connection", "Choose Standalone, Local plugins or Client"),
     ("theme", "Cycle the color scheme"),

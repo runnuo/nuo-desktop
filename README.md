@@ -55,8 +55,8 @@ Standalone starts with built-in chat. It needs no agent package. The local
 `developer` identity has a todo tool and optional retrieval. For agent
 packages and tools such as shell or filesystem, use Local plugins or Client.
 
-Open **Marketplace → Scenarios → Development** to review the developer
-agent with its filesystem, shell, code search and web tools. Approval selects
+Open **Marketplace → Agents → Software Developer** to review the developer
+agent with its Filesystem, Shell and Web tools. Approval selects
 the agent for new threads. Choose your project folder before sending a task.
 Check each grant carefully. Native tools can execute code as your user.
 
@@ -171,16 +171,15 @@ perform these operations. Existing chat content survives revocation.
 ## Marketplace
 
 Browse independent providers, tools, agents, skills, workflows and bundles.
-A tool package may export several operations. A bundle lists packages to
+A tool package may export several operations. A [bundle](docs/dev/screenshots/bundles.png) lists packages to
 install together. Its receipt can be forgotten while keeping the members.
-The skill review includes the full instructions and destination. Desktop
+The [skill](docs/dev/screenshots/skills.png) review includes the full instructions and destination. Desktop
 installs in the current local server profile. The CLI also offers project,
 shared and role scopes. See the [catalog guide](docs/dev/guides/catalog.md).
 
-
 Choose **Marketplace** in the sidebar or press Ctrl+Shift+X. On Home, choose
 **Browse packages** beside the workspace picker. When the sidebar is hidden,
-use the Marketplace icon in the title bar. In a thread, type `/extensions`.
+use the Marketplace icon in the title bar. In a thread, type `/marketplace`.
 Browsing keeps your thread and unsent draft in place.
 
 Press Ctrl+F to search by name, ID, description, publisher or endpoint.
@@ -192,14 +191,16 @@ Under **Installed**, choose a tool to open its management controls. Esc
 returns to the filtered list.
 
 The [provider list](docs/dev/screenshots/providers.png) shows the service
-host and sign-in method. Each extension supplies its own optional [listing icon](docs/dev/guides/catalog.md#listing-icons).
-The screenshots show the signed artwork from Nuo Hub revision 3.
-[Review installation](docs/dev/screenshots/extension-review.png)
+host and sign-in method. Packages may include their own [icons](docs/dev/guides/catalog.md#listing-icons).
+The screenshots use an offline review catalog with sample accounts.
+[Review installation](docs/dev/screenshots/package-review.png)
 shows the full endpoint, publisher, version and requested permissions.
 Expand **Package details** to inspect the package ID and copy the SHA-256 digest.
 
 On Linux x86-64, [Nuo Hub](https://runnuo-hub.github.io/registry/) provides
-a signed catalog. Use **Refresh catalog** to check for updates. Desktop
+a signed catalog. This build requires schema 3. Until a signed schema 3
+release is available, use the offline catalog on a fresh profile. Preserve
+existing profiles and their signed revision records. Use **Refresh catalog** to check for updates. Desktop
 downloads package files when you install them. The optional offline bundle
 has 21 packages for first use. See the [catalog guide](docs/dev/guides/catalog.md)
 for verification and caching.
@@ -296,6 +297,9 @@ button until refresh and while a signal is pending. A fresh click creates
 a separate request. Remote connections receive no runtime snapshot.
 
 ## Working with threads
+
+A [long question](docs/dev/screenshots/question.png) scrolls above its fixed
+submit button so you can review the answers without losing the controls.
 
 [Command receipts](docs/dev/screenshots/transcript.png) stay with the surrounding
 messages. Expand an approval receipt to read the original explanation.
