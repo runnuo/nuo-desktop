@@ -7,20 +7,20 @@ import os
 from pathlib import Path
 import platform
 import re
-import shutil
 import subprocess
 import tempfile
 import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SERVER = ROOT.parent / "nuo-server/target/debug/nuo-server"
+SERVER = "nuo-server-local" if ROOT.name == "nuo-desktop-local" else "nuo-server"
+DEFAULT_SERVER = ROOT.parent / SERVER / "target/debug/nuo-server"
 MAX_PACKAGE = 64 * 1024 * 1024
 # Release input is explicit. Do not publish unrelated packages found in a checkout.
 REVIEWED = """
 antigravity chatgpt-plan commandcode-goat deepseek-api github-copilot
 glm-coding-plan-cn kimi-code opencode-go opendesign-go openrouter-api qianwen-token-plan
-filesystem shell web code-query philosophy-corpus developer operator philosophist
+filesystem shell web canvas philosophy-corpus developer designer operator philosophist
 """.split()
 
 
@@ -108,12 +108,28 @@ def package(root, name, server, out, scratch):
     require(checked["id"] == name and re.fullmatch("[0-9a-f]{64}", checked["digest"]),
             f"Server rejected {name}")
     auth = spec.get("auth", {})
+    kind = manifest.removesuffix(".toml")
     return dict(id=name, name=spec["name"], description=spec.get("description", ""),
-                version=spec["version"], kind=checked["kind"], digest=checked["digest"],
+                version=spec["version"], kind=kind, target="any" if kind == "agent" else target(),
+                provides={kind + "s": [name]}, exports=spec.get("provides", {}).get("tools", []), digest=checked["digest"],
                 publisher="Runnuo", endpoint=spec.get("root_url", ""),
                 static_key=manifest == "provider.toml" and "oauth" not in auth,
                 permissions=permissions(spec), dependencies=checked["dependencies"].get("tools", []),
                 files=files)
+
+
+def release_review(workspace, out):
+    """The offline distribution uses the exact reviewed portable Hub entry."""
+    entry = json.loads(regular(ROOT / "scripts/release-review.json", 8192))
+    file, = entry["files"]
+    skill = workspace / "nuo-lib/examples/skills/release-review/SKILL.md"
+    data = regular(skill, 1024 * 1024)
+    sha = hashlib.sha256(data).hexdigest()
+    require(file == {"path": "SKILL.md", "size": len(data), "sha256": sha}
+            and entry["id"] == "release-review" and entry["kind"] == "skill",
+            "Review changed skill inputs and update scripts/release-review.json")
+    (out / "objects" / sha).write_bytes(data)
+    return entry
 
 
 def main():
@@ -121,14 +137,15 @@ def main():
     parser.add_argument("--extensions", type=Path, default=ROOT.parent,
                         help="Workspace containing the sibling nuo-ext-* repositories")
     parser.add_argument("--out", type=Path, default=ROOT / "target/discover")
-    parser.add_argument("--server", type=Path, default=DEFAULT_SERVER if DEFAULT_SERVER.is_file()
-                        else shutil.which("nuo-server"))
+    parser.add_argument("--server", type=Path, default=DEFAULT_SERVER)
     parser.add_argument("--version", type=int, default=1, help="Monotonically increasing catalog version")
     parser.add_argument("--sign-key", type=Path, help="External Ed25519 private key for an online release")
     parser.add_argument("--days", type=int, default=14, help="Signed catalog lifetime")
     parser.add_argument("--require-pin", action="store_true", help="Check the built-in offline digest")
     args = parser.parse_args()
-    require(args.server and args.server.is_file(), "Pass --server /path/to/nuo-server")
+    require(args.server.is_file() and os.access(args.server, os.X_OK),
+            f"Missing executable verifier at {args.server}. Build the matching nuo-server "
+            "or pass --server /path/to/nuo-server.")
     require(0 < args.version < (1 << 64) and 1 <= args.days <= 90, "Invalid version or expiry")
     require((args.version > 1) == bool(args.sign_key),
             "Use version 1 for the offline bundle and version 2 or higher for a signed update")
@@ -140,8 +157,9 @@ def main():
         (stage / "objects").mkdir(parents=True)
         entries = [package(args.extensions.resolve(), name, args.server.resolve(), stage,
                            Path(work) / "check") for name in REVIEWED]
+        entries.append(release_review(args.extensions.resolve(), stage))
         expires = int(time.time()) + args.days * 86400 if args.sign_key else 0
-        index = dict(schema=1, version=args.version, target=target(), expires=expires, entries=entries)
+        index = dict(schema=3, version=args.version, target=target(), expires=expires, entries=entries)
         data = (json.dumps(index, sort_keys=True, separators=(",", ":")) + "\n").encode()
         require(len(data) <= 512 * 1024, "Catalog exceeds the Desktop limit")
         digest = hashlib.sha256(data).hexdigest()

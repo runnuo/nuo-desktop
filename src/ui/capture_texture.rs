@@ -1,13 +1,10 @@
 //! The active window owns at most two capture textures, including failed loads.
 use std::{io::Cursor, sync::Arc};
 
+use super::texture_device::TextureDevice;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageDecoder, Limits, RgbaImage, codecs::png::PngDecoder};
-use optics_app::{
-    Frame, StartHost,
-    gfx::{Device, Format, Image},
-    ui::sys::optics_ui,
-};
+use optics_app::{Frame, StartHost, gfx::Image};
 
 const MAX_ENCODED: usize = 12 * 1024 * 1024;
 const MAX_EDGE: u32 = 8192;
@@ -60,18 +57,16 @@ fn decode(png: &str) -> Option<RgbaImage> {
 #[derive(Default)]
 pub(crate) struct CaptureTextures {
     entries: Vec<(Arc<str>, Option<Image>)>,
-    device: Option<Device>,
-    ui: *mut optics_ui,
+    device: Option<TextureDevice>,
 }
 
 impl CaptureTextures {
-    pub(crate) fn start(&mut self, host: StartHost) {
+    pub(crate) fn start(&mut self, mut host: StartHost) {
         self.stop();
-        self.ui = host.ui().as_raw();
-        self.device = host.try_optics_gfx_device();
+        self.device = TextureDevice::acquire(&mut host);
     }
 
-    /// Run from the stop hook while the window still owns the borrowed device.
+    /// Run from the stop hook before the window disposes its resources.
     pub(crate) fn stop(&mut self) {
         *self = Self::default();
     }
@@ -86,14 +81,7 @@ impl CaptureTextures {
             }
             let image = self.device.as_ref().and_then(|device| {
                 let rgba = decode(png)?;
-                Image::from_bytes(
-                    device,
-                    rgba.width(),
-                    rgba.height(),
-                    Format::Rgba8Unorm,
-                    &rgba,
-                )
-                .ok()
+                device.upload(rgba.width(), rgba.height(), &rgba)
             });
             self.entries.push((Arc::clone(png), image));
         }
@@ -104,22 +92,9 @@ impl CaptureTextures {
         else {
             return false;
         };
-        if self.ui != f.as_raw()
-            || !width.is_finite()
-            || !height.is_finite()
-            || width <= 0.
-            || height <= 0.
-        {
-            return false;
-        }
-        // SAFETY: the frame belongs to the UI that supplied the device, the
-        // cache holds this immutable image through the call, and the draw
-        // list retains its own reference. No raw handle escapes this call.
-        #[allow(unsafe_code)]
-        unsafe {
-            f.image_rounded(image.as_raw().cast(), width, height, 8.)
-        };
-        true
+        self.device
+            .as_ref()
+            .is_some_and(|device| device.paint(f, image, width, height, 8.))
     }
 }
 

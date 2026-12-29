@@ -8,18 +8,22 @@ use super::{
     catalog::{self, Entry},
     wire::Socket,
 };
+#[cfg(test)]
+use crate::state::discover::Change;
 use crate::state::{
     UiEvent,
     discover::{
-        Change, ConnectionAction, ConnectionInfo, ConnectionList, ConnectionTarget, InstallPhase,
-        InstallProgress, Installed, Operation, Outcome, Package, ProviderAction, Reply, Request,
-        inventory,
+        ConnectionAction, ConnectionInfo, ConnectionList, ConnectionTarget, InstallPhase,
+        InstallProgress, Installed, Operation, Outcome, Package, Plan, ProviderAction, Reply,
+        Request,
     },
 };
+use nuo_host::marketplace::install::{self, inventory, verify};
+#[cfg(test)]
+use nuo_protocol::PluginAdmission;
 use nuo_protocol::{
-    AgentRequest, AgentResponse, ConnectStatus, ConnectionAuth, ControlRequest, PluginActionReport,
-    PluginAdmission, PluginInventory, ProviderPickerRow, ProviderPickerSnapshot, ThreadPhase,
-    ThreadTarget,
+    AgentRequest, AgentResponse, ConnectStatus, ConnectionAuth, ControlRequest, ProviderPickerRow,
+    ProviderPickerSnapshot, SkillInstallTarget, ThreadPhase, ThreadTarget,
     wire::{Wire, WireFrame},
 };
 use std::time::Duration;
@@ -114,7 +118,19 @@ impl BackendManager {
         async move {
             let catalog = catalog::load(refresh).await?;
             let installed = if local {
-                inventory(&Self::inventory_on(channel.as_ref()).await?)
+                let mut rows = inventory(&Self::inventory_on(channel.as_ref()).await?);
+                rows.extend(
+                    install::portable_inventory(SkillInstallTarget::User, |r| {
+                        let channel = channel.as_ref();
+                        async move {
+                            Self::control_on(channel, r)
+                                .await?
+                                .ok_or_else(|| CHANGED.into())
+                        }
+                    })
+                    .await?,
+                );
+                rows
             } else {
                 vec![]
             };
@@ -154,7 +170,42 @@ impl BackendManager {
     ) -> Result<Outcome, String> {
         match op {
             Operation::Browse { refresh } => self.browse_catalog(refresh).await,
-            Operation::Install(packages) => {
+            Operation::Remove(package) => {
+                self.require_owner()?;
+                let expected_digest = package.digest.ok_or(CHANGED)?;
+                let request = match package.kind {
+                    catalog::CatalogKind::Skill => ControlRequest::ManageSkillPackage {
+                        request: nuo_protocol::SkillPackageRequest::Uninstall {
+                            name: package.id,
+                            target: SkillInstallTarget::User,
+                            expected_digest,
+                        },
+                    },
+                    catalog::CatalogKind::Bundle => ControlRequest::ManageBundle {
+                        request: nuo_protocol::BundleRequest::Forget {
+                            id: package.id,
+                            expected_digest,
+                        },
+                    },
+                    _ => return Err(CHANGED.into()),
+                };
+                self.package_request(request).await?;
+                self.installed_packages().await.map(Outcome::Removed)
+            }
+            Operation::Preview(packages) => {
+                let plan = if self.active_kind == Some(ActiveBackendKind::Local) {
+                    let mut next = Self::new();
+                    next.connect(StartupMode::Managed, None, wake.clone())
+                        .await?;
+                    let result = next.prepare_plan(&packages).await;
+                    next.disconnect().await;
+                    result?
+                } else {
+                    self.prepare_plan(&packages).await?
+                };
+                Ok(Outcome::Preview(Box::new(plan)))
+            }
+            Operation::Install(packages, reviewed) => {
                 let updates = request_id.map(|id| ProgressSink { id, tx, wake });
                 let installed = if self.active_kind == Some(ActiveBackendKind::Local) {
                     // Keep the current backend, tabs and drafts intact until
@@ -162,7 +213,10 @@ impl BackendManager {
                     let mut next = Self::new();
                     next.connect(StartupMode::Managed, None, wake.clone())
                         .await?;
-                    let installed = match next.install_reviewed(&packages, updates).await {
+                    let installed = match next
+                        .install_reviewed(&packages, reviewed.as_deref(), updates)
+                        .await
+                    {
                         Ok(installed) => installed,
                         Err(error) => {
                             next.disconnect().await;
@@ -177,7 +231,8 @@ impl BackendManager {
                     *self = next;
                     installed
                 } else {
-                    self.install_reviewed(&packages, updates).await?
+                    self.install_reviewed(&packages, reviewed.as_deref(), updates)
+                        .await?
                 };
                 Ok(Outcome::Installed(installed))
             }
@@ -218,19 +273,6 @@ impl BackendManager {
                     "Provider setup timed out. Check the connection and retry.".to_string()
                 })?
             }
-            Operation::Default => {
-                let (mut picker, snapshot) = self.picker().await?;
-                picker.finish().await;
-                Ok(Outcome::Default(
-                    snapshot
-                        .rows
-                        .iter()
-                        .find(|row| {
-                            row.key_ready && row.id == snapshot.default_id && !row.model.is_empty()
-                        })
-                        .map(|row| (row.id.clone(), row.model.clone())),
-                ))
-            }
         }
     }
 
@@ -242,103 +284,72 @@ impl BackendManager {
         }
     }
 
+    async fn package_request(&self, request: ControlRequest) -> Result<String, String> {
+        self.send_control(request)
+            .await?
+            .ok_or_else(|| CHANGED.into())
+    }
+
+    async fn prepare_plan(&self, packages: &[Package]) -> Result<Plan, String> {
+        self.require_owner()?;
+        let store = catalog::store()?;
+        let catalog = store.load(false).await?;
+        let root = &packages.last().ok_or(CHANGED)?.entry.id;
+        if !catalog
+            .resolve(root)?
+            .into_iter()
+            .eq(packages.iter().map(|p| &p.entry))
+        {
+            return Err(CHANGED.into());
+        }
+        install::preview(&store, &catalog, root, SkillInstallTarget::User, |r| {
+            self.package_request(r)
+        })
+        .await
+    }
+
     async fn install_reviewed(
         &self,
         packages: &[Package],
+        reviewed: Option<&Plan>,
         updates: Option<ProgressSink<'_>>,
     ) -> Result<Vec<Installed>, String> {
-        self.require_owner()?;
-        if packages.is_empty() {
-            return Err("Select at least one extension.".into());
-        }
-        if packages.len() != 1 && packages.iter().any(|p| p.entry.kind.plugin().is_none()) {
-            return Err("Review workflow dependencies separately in Extensions.".into());
-        }
-        let mut staged = vec![];
-        // Verify every required download before making any changes.
-        let mut current = self.query_plugin_inventory().await?;
-        for (index, p) in packages.iter().enumerate() {
-            if let Some(progress) = &updates {
-                progress.send(InstallPhase::Preparing, index).await;
-            }
-            let actual = Package::current(&p.entry, &inventory(&current));
-            let mut checked = p.clone();
-            if actual != p.before {
-                // A dormant private profile may already have the exact
-                // revision. Never replace a revision the user did not see.
-                checked.before = actual;
-                if !matches!(checked.change(), Ok(Change::Keep | Change::Approve)) {
-                    return Err(CHANGED.into());
-                }
-            }
-            let change = checked.change()?;
-            let stage = if matches!(change, Change::Install | Change::Update) {
-                Some(catalog::stage(&p.entry).await?)
-            } else {
-                None
-            };
-            staged.push((checked, change, stage));
-        }
-        for (index, (p, change, stage)) in staged.into_iter().enumerate() {
-            if let Some(progress) = &updates {
-                let phase = if change == Change::Keep {
-                    InstallPhase::Verifying
-                } else {
-                    InstallPhase::Installing
-                };
-                progress.send(phase, index).await;
-            }
-            let e = &p.entry;
-            current = self.query_plugin_inventory().await?;
-            if Package::current(e, &inventory(&current)) != p.before {
+        let plan = self.prepare_plan(packages).await?;
+        if let Some(expected) = reviewed {
+            if &plan != expected {
                 return Err(CHANGED.into());
             }
-            if let Some(stage) = stage {
-                let source = stage
-                    .path()
-                    .to_str()
-                    .ok_or("Invalid staging path")?
-                    .to_owned();
-                let report: PluginActionReport = self
-                    .extension_reply(ControlRequest::InstallPlugin {
-                        source,
-                        force: change == Change::Update,
-                    })
-                    .await
-                    .map_err(|error| {
-                        if e.kind.plugin().is_none() && !e.dependencies.is_empty() {
-                            let tools = e.dependencies.join(", ");
-                            format!("{error} Check {tools} in Extensions → Tools before retrying.")
-                        } else {
-                            error
-                        }
-                    })?;
-                current = report.inventory;
-            }
-            let Some(kind) = e.kind.plugin() else {
-                if Package::current(e, &inventory(&current)).is_none() {
-                    return Err(CHANGED.into());
-                }
-                // Installation only stages a revision. Activation, grants
-                // and scheduling require separate owner actions.
-                continue;
-            };
-            let decision = verify(&current, e, false)?;
-            if matches!(
-                decision,
-                PluginAdmission::Pending | PluginAdmission::DigestChanged
-            ) {
-                let report: PluginActionReport = self
-                    .extension_reply(ControlRequest::ApprovePlugin {
-                        kind,
-                        id: e.id.clone(),
-                    })
-                    .await?;
-                current = report.inventory;
-            }
-            verify(&current, e, true)?;
+        } else if plan.items.iter().zip(packages).any(|(item, p)| {
+            item.skill.is_some()
+                || item.kind == catalog::CatalogKind::Bundle
+                || item.before != p.before
+        }) {
+            return Err(CHANGED.into());
         }
-        Ok(inventory(&current))
+        let send = |r| self.package_request(r);
+        install::apply_with_progress(
+            &catalog::store()?,
+            &plan,
+            &plan.expected_plan,
+            &send,
+            |phase, index| {
+                let sink = updates.as_ref();
+                async move {
+                    if let Some(sink) = sink {
+                        sink.send(phase, index).await;
+                    }
+                }
+            },
+        )
+        .await?;
+        self.installed_packages().await
+    }
+
+    async fn installed_packages(&self) -> Result<Vec<Installed>, String> {
+        let send = |r| self.package_request(r);
+        let mut rows = inventory(&self.query_plugin_inventory().await?);
+        rows.extend(install::portable_inventory(SkillInstallTarget::User, send).await?);
+        Ok(rows)
     }
 
     async fn picker(&self) -> Result<(Picker, ProviderPickerSnapshot), String> {
@@ -359,29 +370,6 @@ impl BackendManager {
         })
         .await
         .map_err(|_| "The local provider picker timed out.".to_string())?
-    }
-}
-
-fn verify(inv: &PluginInventory, entry: &Entry, approved: bool) -> Result<PluginAdmission, String> {
-    let row = inv
-        .entries
-        .iter()
-        .find(|p| Some(p.kind) == entry.kind.plugin() && p.id == entry.id)
-        .ok_or(CHANGED)?;
-    if (row.kind == nuo_protocol::PluginKind::Provider && row.reload_pending)
-        || row.origin.is_some()
-        || row.digest.as_deref() != Some(entry.digest.as_str())
-        || row.version.as_deref() != Some(entry.version.as_str())
-    {
-        return Err(CHANGED.into());
-    }
-    match row.admission {
-        PluginAdmission::NotRequired | PluginAdmission::Trusted => Ok(row.admission),
-        PluginAdmission::Pending | PluginAdmission::DigestChanged if !approved => Ok(row.admission),
-        _ => Err(format!(
-            "{} is not approved. Check the Server plugins panel.",
-            entry.name
-        )),
     }
 }
 

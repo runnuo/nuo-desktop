@@ -19,7 +19,7 @@ scope: [nuo-desktop]
 ## Drafts and history
 
 - **New thread** focuses one in-memory draft. Repeated clicks or Ctrl+N preserve its text and create no backend records. Home lets Standalone users configure a provider before opening a thread.
-- Only an explicit first send schedules the initial prompt. A local request ID matches the subscription acknowledgement. Standalone sends once after the first matching snapshot if the draft is unchanged. Wire also waits for the subsequent `Ready` transition. A failed creation or preparation leaves the Home draft available. Wire subscription messages carry neither the ID nor the draft.
+- Only an explicit first send schedules the initial prompt. A local request ID matches the subscription acknowledgement. Standalone sends once after the first matching snapshot if the draft is unchanged. Wire also waits for the subsequent `Ready` transition. [Group conversations](0008-conversation-targets.md) additionally require confirmed room membership. A failed creation or preparation leaves the Home draft available. Wire subscription messages carry neither the ID nor the draft.
 - The sidebar and command palette hide empty records. A first send supplies the provisional title until the backend publishes history. The desktop stores folder IDs, names and thread membership in `desktop.json`. Dragging and menu moves use the same reducer action. Removing a folder preserves all conversations. Moving a thread leaves its workspace, tools and permissions intact.
 - [WorkBuddy’s task bar](https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Task-Bar) and [Antigravity artifacts](https://antigravity.google/docs/artifacts/) informed the split between entering a task and inspecting progress. The inspector reuses the transcript’s renderer for the five most recent calls. It shares expansion state, plugin decisions and fallback handling.
 - The [artwork library](../../assets/README.md) contains Nuo’s own vectors. The screenshots use synthetic data.
@@ -45,6 +45,12 @@ The local agent restores the saved root on activation. Remote connections use th
 - The bridge acknowledges a successful delete. An authoritative removal event clears the draft, pins and navigation history for that ID. A rejected delete leaves the session available.
 - The layout computes visible widths from the viewport and preferred widths. Keep 440 logical pixels for the center. When the rails compete, the most recently opened rail wins. Resizing the viewport leaves stored widths unchanged.
 - Optics measures line breaks before flex layout. Markdown receives a width budget from the containing view. Deduct the space for bubble padding, markers and code frames before measuring text. Give flexible space its own node to keep adjacent hit targets compact.
+
+## Workspace pages
+
+Extensions, Connections and Workflows share one main area. Derive the heading, active sidebar row and search target from the same page. Switching pages retires pending reads from the previous page and keeps the current thread and draft. Escape clears the current search before returning to the editor. Ctrl+W leaves the page without closing the thread.
+
+The [plugin manager](0006-desktop-plugins.md) handles Desktop and Server packages. Keeping workflows in that dialog would leave the previous page selected and block the sidebar during schedule management. The [Workflows page](../dev/screenshots/workflows.png) owns plan setup, history and shared actions. Opening it does not change permissions or trigger a run. The marketplace can link an installed workflow to the page by package ID. Composite extensions still require member activation in Server.
 
 ## Verification
 

@@ -107,7 +107,8 @@ impl BackendBridge {
                             tx.send(UiEvent::Discover(Box::new(reply)), &wake).await;
                             // Image delivery must never gate browsing or installation.
                             if let Some(catalog) = catalog
-                                && let Some(art) = catalog.artwork().await
+                                && let Some(art) =
+                                    crate::backend::catalog::listing_artwork(&catalog).await
                             {
                                 tx.send(UiEvent::ListingArtwork(Arc::new(art)), &wake).await;
                             }
@@ -150,15 +151,14 @@ impl BackendBridge {
                             let tx = event_tx.clone();
                             let wake = on_wake.clone();
                             browsing.spawn(async move {
-                                if let Some(art) = crate::backend::catalog::artwork::cached().await
-                                {
+                                if let Some(art) = crate::backend::catalog::cached_artwork().await {
                                     tx.send(UiEvent::ConnectionArtwork(id, Arc::new(art)), &wake)
                                         .await;
                                 }
                             });
                         }
                         // Let approved installations finish on the host when the window closes.
-                        let installing = matches!(request.op, Operation::Install(_));
+                        let installing = matches!(request.op, Operation::Install(_, _));
                         tokio::select! {
                             biased;
                             _ = event_tx.tx.closed(), if !installing => {
@@ -196,11 +196,21 @@ impl BackendBridge {
                                     local.refresh_provider_picker().await;
                                 } else if manager.companion.is_some() {
                                     use crate::state::discover::Outcome;
-                                    if let Ok(Outcome::Default(route)) = manager
-                                        .discover_op(Operation::Default, &event_tx, &on_wake)
+                                    let tx = event_tx.clone();
+                                    let wake = on_wake.clone();
+                                    browsing.spawn(async move {
+                                        if let Some(art) =
+                                            crate::backend::catalog::cached_artwork().await
+                                        {
+                                            tx.send(UiEvent::CachedArtwork(Arc::new(art)), &wake)
+                                                .await;
+                                        }
+                                    });
+                                    if let Ok(Outcome::Connections(list)) = manager
+                                        .discover_op(Operation::Connections, &event_tx, &on_wake)
                                         .await
                                     {
-                                        emit(&event_tx, UiEvent::PluginDefault(route), &on_wake)
+                                        emit(&event_tx, UiEvent::PluginConnections(list), &on_wake)
                                             .await;
                                     }
                                 }
@@ -520,17 +530,40 @@ impl BackendBridge {
                         }
                     }
                     BackendCmd::SlashCommand { thread_id, text } => {
-                        if let Err(err) = manager.slash_command(thread_id, text) {
+                        if let Err(error) = manager.slash_command(thread_id.clone(), text.clone()) {
+                            emit(
+                                &event_tx,
+                                UiEvent::SlashFailed {
+                                    thread_id,
+                                    text,
+                                    error,
+                                },
+                                &on_wake,
+                            )
+                            .await;
+                        }
+                    }
+                    BackendCmd::Capability { thread_id, action } => {
+                        if let Err(err) = manager.capability(thread_id, action) {
                             emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
                         }
                     }
-                    BackendCmd::McpServers {
+                    BackendCmd::PreviewSkill {
                         thread_id,
-                        reconnect,
+                        name,
+                        id,
                     } => {
-                        if let Err(err) = manager.mcp_servers(thread_id, reconnect) {
-                            emit(&event_tx, UiEvent::BackendError(err), &on_wake).await;
-                        }
+                        let preview = manager.preview_skill(thread_id.clone(), name).await;
+                        emit(
+                            &event_tx,
+                            UiEvent::SkillPreview {
+                                thread_id,
+                                id,
+                                preview,
+                            },
+                            &on_wake,
+                        )
+                        .await;
                     }
                     BackendCmd::CompleteComposer {
                         thread_id,

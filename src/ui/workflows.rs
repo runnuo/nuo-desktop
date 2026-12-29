@@ -1,5 +1,5 @@
 //! Workflow setup, lifecycle management, history inspection, and
-//! permission-filtered export views rendered in the Workflows tab.
+//! permission-filtered export views for the Workflows page.
 
 use super::layout::text;
 use super::overlays::field_style;
@@ -14,12 +14,15 @@ use nuo_protocol::plugin::{
     setup::{SetupReview, WorkflowSetup},
 };
 use nuo_protocol::workflow::{FormField, Timestamp};
-use optics_app::ui::{Align, Frame, Style, TextBuf};
+use optics_app::ui::{Frame, Style, TextBuf};
 use optics_app::window::FileDialog;
 use std::collections::BTreeMap;
 
 #[cfg(test)]
 mod conformance;
+mod page;
+
+pub(super) use page::build;
 
 fn section_title(f: &mut Frame<'_>, title: &str) {
     let p = theme::palette(f);
@@ -33,7 +36,7 @@ fn section_title(f: &mut Frame<'_>, title: &str) {
 
 fn form_field(f: &mut Frame<'_>, id: &str, label: &str, hint: &str, buf: &mut TextBuf) {
     let p = theme::palette(f);
-    f.column().cross(Align::Stretch).gap(5.).show(|f| {
+    f.column().items_stretch().gap(5.).show(|f| {
         f.text(label)
             .size(text::SMALL)
             .weight(530.)
@@ -48,7 +51,7 @@ fn form_field(f: &mut Frame<'_>, id: &str, label: &str, hint: &str, buf: &mut Te
     });
 }
 
-pub(super) fn workflow_inputs(
+fn workflow_inputs(
     f: &mut Frame<'_>,
     revision: &Revision,
     buffers: &mut BTreeMap<String, TextBuf>,
@@ -109,7 +112,7 @@ pub(super) fn workflow_inputs(
     changes
 }
 
-pub(super) fn workflow_view(schedule: String) -> UserAction {
+fn workflow_view(schedule: String) -> UserAction {
     UserAction::ManageWorkflow(WorkflowChange {
         schedule,
         operation: Change::View,
@@ -118,12 +121,13 @@ pub(super) fn workflow_view(schedule: String) -> UserAction {
     })
 }
 
-pub(super) fn workflow_setup(
+fn workflow_setup(
     f: &mut Frame<'_>,
     state: &mut AppState,
-    revision: &Revision,
+    index: usize,
     actions: &mut Vec<UserAction>,
 ) {
+    let revision = &state.revisions[index];
     let p = theme::palette(f);
     let open = state.setup_digest.as_ref() == Some(&revision.digest);
     f.row().show(|f| {
@@ -494,25 +498,37 @@ fn pending_question(
     });
 }
 
-pub(super) fn workflow_management(
+fn workflow_management(
     f: &mut Frame<'_>,
     state: &mut AppState,
+    width: f32,
     actions: &mut Vec<UserAction>,
 ) {
     let p = theme::palette(f);
     f.row().gap(8.).items_center().show(|f| {
-        f.field("workflow_lookup", &mut state.workflow_id)
-            .placeholder("Plan ID, including archived plans")
+        let submitted = f
+            .field("workflow_lookup", &mut state.workflow_id)
+            .placeholder(if width / state.text_scale.max(1.) < 390. {
+                "Plan ID"
+            } else {
+                "Plan ID, including archived plans"
+            })
             .leading(state.icons.history, 15.)
             .height(34.)
-            .style(field_style(&p))
+            .style(field_style(&p).with_bg(p.layer1))
             .flex(1.)
-            .show();
-        if f.action("View history").height(34.).show().clicked {
-            let id = state.workflow_id.as_str();
-            if !id.trim().is_empty() {
-                actions.push(workflow_view(id.trim().into()));
-            }
+            .show()
+            .submitted;
+        let id = state.workflow_id.as_str();
+        let enabled = !id.trim().is_empty() && !state.server_plugins_loading && !state.modal_open();
+        let clicked = f
+            .action("View history")
+            .disabled(!enabled)
+            .height(34.)
+            .show()
+            .clicked;
+        if enabled && (submitted || clicked) {
+            actions.push(workflow_view(id.trim().into()));
         }
     });
     let Some(mut review) = state.workflow_review.clone() else {
@@ -545,7 +561,7 @@ pub(super) fn workflow_management(
     if review.request.operation.is_wait()
         || (review.wait.is_some() && review.request.operation == Change::View)
     {
-        f.column().cross(Align::Stretch).gap(6.).show(|f| {
+        f.column().items_stretch().gap(6.).show(|f| {
             pending_question(
                 f,
                 &review,
@@ -601,10 +617,12 @@ pub(super) fn workflow_management(
                 ),
                 &diff_view,
                 super::view_renderer::ViewContext {
+                    text_scale: state.text_scale,
                     state: &state.session.ui_view_state,
                     plugins: &state.desktop_plugins,
+                    stage: &state.view_stage,
                 },
-                560.0,
+                width,
                 actions,
             );
         }
@@ -794,10 +812,12 @@ pub(super) fn workflow_management(
                     ),
                     &view,
                     super::view_renderer::ViewContext {
+                        text_scale: state.text_scale,
                         state: &state.session.ui_view_state,
                         plugins: &state.desktop_plugins,
+                        stage: &state.view_stage,
                     },
-                    560.0,
+                    width,
                     actions,
                 );
             } else if let Some(detail) = &run.report {
@@ -899,7 +919,8 @@ pub(super) fn workflow_management(
 mod tests {
     use super::*;
     use crate::state::{
-        ActiveBackendKind, BackendCmd, ConnectionState, PluginTab, UiEvent,
+        ActiveBackendKind, BackendCmd, ConnectionState, UiEvent,
+        discover::DiscoverStep,
         reducer::{apply_action, apply_event},
     };
     use nuo_protocol::workflow::{Choice, HumanWait};
@@ -920,13 +941,11 @@ mod tests {
             Timestamp::from_second(now.as_second() + 600).unwrap(),
         )
         .unwrap();
-        AppState {
+        let mut state = AppState {
             connection: ConnectionState::Ready {
                 kind: ActiveBackendKind::LocalDaemon,
                 endpoint: "test".into(),
             },
-            show_plugins_drawer: true,
-            plugin_tab: PluginTab::Workflows,
             workflow_review: Some(
                 serde_json::from_value(serde_json::json!({
                     "request":{"schedule":"audit","operation":"view"},
@@ -939,7 +958,9 @@ mod tests {
                 .unwrap(),
             ),
             ..AppState::default()
-        }
+        };
+        state.discover.step = DiscoverStep::Workflows;
+        state
     }
 
     fn form_plan() -> AppState {
@@ -1349,8 +1370,6 @@ mod tests {
                 kind: ActiveBackendKind::LocalDaemon,
                 endpoint: "test".into(),
             },
-            show_plugins_drawer: true,
-            plugin_tab: PluginTab::Workflows,
             workflow_review: Some(serde_json::from_value(serde_json::json!({
                 "request": { "schedule": "audit", "operation": "edit" },
                 "digest": "revision", "current": "Max runs 1", "proposed": "Max runs 3",
@@ -1364,6 +1383,7 @@ mod tests {
             })).unwrap()),
             ..AppState::default()
         };
+        state.discover.step = DiscoverStep::Workflows;
         let input = Input::new((760., 520.), 1. / 60.);
         let mut ui = Ui::headless().unwrap();
         let actions = ui.frame(&input, |f| crate::ui::build(&mut state, f, &input));

@@ -1,7 +1,7 @@
 //! Human review of the latest Tessera capture and its matching input receipt.
 use optics_app::ui::{Align, Color, Frame, Input, Insets, Style, patterns::DialogSize};
 
-use super::{hints::Hint, layout::text, theme};
+use super::{layout::text, theme};
 use crate::state::{
     AppState, UserAction,
     computer_use::{Capture, Click, ComputerUse, InputState, Side, operation},
@@ -118,20 +118,21 @@ pub(super) fn review_panel(
     let layout = if wide {
         f.row().items_center()
     } else {
-        f.column().cross(Align::Stretch)
+        f.column().items_stretch()
     };
     layout.gap(14.).show(|f| {
         let (preview, ()) = f
             .column()
             .id_label("review_preview", "Enlarge capture")
+            .tooltip("Enlarge capture")
             .width(size)
             .show(|f| image(f, state, shot, Some(click), size, height));
-        if preview.hint(&state.hints, "Enlarge capture").clicked {
+        if preview.clicked {
             actions.push(UserAction::InspectCapture(Side::Before));
         }
         f.column()
             .flex(if wide { 1. } else { 0. })
-            .cross(Align::Stretch)
+            .items_stretch()
             .gap(6.)
             .show(|f| {
                 f.text("Computer use · Tessera")
@@ -188,7 +189,7 @@ pub(super) fn timeline(
     f.column()
         .gap(10.)
         .padding(12.)
-        .cross(Align::Stretch)
+        .items_stretch()
         .corner_radii(14.)
         .bg(p.layer1)
         .show(|f| {
@@ -218,8 +219,7 @@ pub(super) fn timeline(
                 if f.icon_action("dismiss", state.icons.close)
                     .subtle()
                     .size(24., 24.)
-                    .show()
-                    .hint(&state.hints, "Dismiss screenshots")
+                    .tooltip("Dismiss screenshots").show()
                     .clicked
                 {
                     actions.push(UserAction::DismissCaptures);
@@ -237,7 +237,7 @@ pub(super) fn timeline(
                     let Some(shot) = shot else { continue };
                     let (button, ()) = f
                         .column()
-                        .id_label(label, label)
+                        .id_label(label, label).tooltip("Enlarge capture")
                         .width(col)
                         .gap(5.)
                         .corner_radii(8.)
@@ -267,7 +267,7 @@ pub(super) fn timeline(
                                 f.pop_style();
                             });
                         });
-                    if button.hint(&state.hints, "Enlarge capture").clicked {
+                    if button.clicked {
                         actions.push(UserAction::InspectCapture(side));
                     }
                 }

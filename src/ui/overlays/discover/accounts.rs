@@ -1,7 +1,7 @@
 //! Named provider connections share the workbench's native review dialogs.
 use super::{
-    Action, Align, AppState, Filter, Frame, Hint, Step, Style, UserAction, back, badge, detail,
-    field_style, flex_spacer, search, text, theme,
+    Action, AppState, Filter, Frame, Step, Style, UserAction, back, badge, detail, field_style,
+    flex_spacer, search, text, theme,
 };
 use crate::state::discover::{ConnectionInfo, Discover};
 use crate::ui::marketplace::{auth_method, category_badge};
@@ -10,12 +10,12 @@ pub(super) fn providers(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<U
     let p = theme::palette(f);
     let d = &state.discover;
     f.scroll_area("provider_choices").flex(1.).show(|f| {
-        f.column().gap(6.).cross(Align::Stretch).show(|f| {
+        f.column().gap(6.).items_stretch().show(|f| {
             if d.error.is_some() {
                 return;
             }
             if d.provider_choices().next().is_none() {
-                detail(f, "Install or approve a provider in Extensions to add a connection.");
+                detail(f, "Install or approve a provider in Marketplace to add a connection.");
                 return;
             }
             detail(f, "Choose an installed provider. You can add several connections to the same provider.");
@@ -28,7 +28,7 @@ pub(super) fn providers(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<U
                     .style(Style::new().with_bg_hover(p.hover).with_bg_pressed(p.pressed))
                     .show(|f| {
                         badge(f, state, &p, item, 38.);
-                        f.column().flex(1.).cross(Align::Stretch).gap(3.).show(|f| {
+                        f.column().flex(1.).items_stretch().gap(3.).show(|f| {
                             f.text(&item.name).size(text::UI).weight(600.).color(p.text).ellipsis().show();
                             detail(f, auth_method(item));
                         });
@@ -105,7 +105,7 @@ pub(super) fn confirm(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec
     let delete = d.step == Step::Delete;
     let mut submit = false;
     f.scroll_area("confirm_account").flex(1.).show(|f| {
-        f.column().cross(Align::Stretch).gap(8.).show(|f| {
+        f.column().items_stretch().gap(8.).show(|f| {
             if delete {
                 f.text(&name).weight(610.).size(text::H3).color(p.text).wrap(true).show();
                 detail(f, "This removes the connection and its saved credentials from this server. Threads using it may need another connection. The provider stays installed.");
@@ -150,6 +150,7 @@ fn model_row(f: &mut Frame<'_>, state: &AppState, model: &str, selected: bool) -
     let p = theme::palette(f);
     f.row()
         .id_label(model, model)
+        .tooltip(model)
         .items_center()
         .gap(10.)
         .padding_xy(12., 0.)
@@ -178,7 +179,6 @@ fn model_row(f: &mut Frame<'_>, state: &AppState, model: &str, selected: bool) -
             );
         })
         .0
-        .hint(&state.hints, model)
         .clicked
 }
 
@@ -188,7 +188,7 @@ fn heading(state: &AppState, f: &mut Frame<'_>, row: &ConnectionInfo) {
         if !state.listing_images.paint(f, &row.provider, 34.) {
             category_badge(f, state.icons, &p, Filter::Providers, 34.);
         }
-        f.column().flex(1.).cross(Align::Stretch).gap(2.).show(|f| {
+        f.column().flex(1.).items_stretch().gap(2.).show(|f| {
             f.text(&row.name)
                 .size(text::UI)
                 .weight(620.)
@@ -223,7 +223,7 @@ pub(super) fn models(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<
     let Some(row) = d.account() else { return };
     let query = d.model_query.as_str().trim().to_lowercase();
     f.scroll_area("provider_models").flex(1.).show(|f| {
-        f.column().cross(Align::Stretch).gap(3.).show(|f| {
+        f.column().items_stretch().gap(3.).show(|f| {
             if !row.ready {
                 detail(f, "Set up credentials to use this connection.");
                 return;
@@ -260,14 +260,13 @@ pub(super) fn models(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<
         if row.builtin {
             return;
         }
-        if crate::ui::connections::icon_button(
+        if crate::ui::pages::icon_button(
             f,
             "Delete connection",
             state.icons.trash,
             &theme::palette(f),
             false,
         )
-        .hint(&state.hints, "Delete connection")
         .clicked
         {
             actions.push(UserAction::Discover(Action::Delete));
@@ -293,7 +292,7 @@ pub(super) fn picker(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<
     let d = &state.discover;
     let query = d.model_query.as_str().trim().to_lowercase();
     f.scroll_area("connection_models").flex(1.).show(|f| {
-        f.column().cross(Align::Stretch).gap(6.).show(|f| {
+        f.column().items_stretch().gap(6.).show(|f| {
             let mut found = false;
             for row in d
                 .connections

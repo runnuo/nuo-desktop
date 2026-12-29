@@ -134,15 +134,7 @@ impl ThreadList<'_> {
                         .height(28.)
                         .show()
                 } else {
-                    row_button(
-                        self.hints,
-                        f,
-                        p,
-                        "new_folder",
-                        "New folder",
-                        self.icons.plus,
-                        false,
-                    )
+                    row_button(f, p, "new_folder", "New folder", self.icons.plus, false)
                 };
                 if new.clicked {
                     self.sidebar.editor = Some(FolderEditor::new(None));
@@ -174,17 +166,8 @@ impl ThreadList<'_> {
             if field.changed {
                 editor.error = None;
             }
-            let apply = row_button(
-                self.hints,
-                f,
-                p,
-                "save_folder",
-                "Save folder",
-                self.icons.check,
-                false,
-            );
+            let apply = row_button(f, p, "save_folder", "Save folder", self.icons.check, false);
             let cancel = row_button(
-                self.hints,
                 f,
                 p,
                 "cancel_folder",
@@ -239,6 +222,7 @@ impl ThreadList<'_> {
             let (header, ()) = f
                 .row()
                 .id_label("folder", &folder.name)
+                .tooltip(&folder.name)
                 .height(32.)
                 .flex(1.)
                 .items_center()
@@ -270,7 +254,6 @@ impl ThreadList<'_> {
                     f.pop_style();
                 });
             let button = row_button(
-                self.hints,
                 f,
                 p,
                 "folder_options",
@@ -280,7 +263,7 @@ impl ThreadList<'_> {
             );
             (header, button)
         });
-        header.hint(self.hints, &folder.name);
+
         self.drop_on(header, Some(&folder.id));
         if button.clicked {
             f.place_toggle(MENU);
@@ -335,7 +318,7 @@ impl ThreadList<'_> {
             f.scroll_area("destinations")
                 .height(34. * rows.min(6) as f32)
                 .show(|f| {
-                    f.column().cross(Align::Stretch).show(|f| {
+                    f.column().items_stretch().show(|f| {
                         for folder in self
                             .folders
                             .iter()
@@ -343,14 +326,14 @@ impl ThreadList<'_> {
                         {
                             let response = nav_row(
                                 f,
-                                p,
                                 &folder.id,
                                 self.icons.folder,
                                 &folder.name,
                                 false,
                                 None,
+                                &folder.name,
                             );
-                            if response.hint(self.hints, &folder.name).clicked {
+                            if response.clicked {
                                 self.actions.push(UserAction::MoveToFolder {
                                     thread_id: thread.id.clone(),
                                     folder_id: Some(folder.id.clone()),

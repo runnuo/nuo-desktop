@@ -44,8 +44,8 @@ pub struct Palette {
     pub dialog_fill: Color,
     /// Inset fields against a dialog surface.
     pub field_fill: Color,
-    /// Inline code chip fill.
-    pub inline_code_bg: Color,
+    /// Inline code foreground.
+    pub inline_code: Color,
     /// Code block fill.
     pub code_bg: Color,
     /// Soft selection highlight.
@@ -113,7 +113,7 @@ impl Palette {
                 composer_fill: dialog_fill,
                 dialog_fill,
                 field_fill: Color::rgb(33, 35, 40),
-                inline_code_bg: layer2,
+                inline_code: Color::rgb(196, 207, 236),
                 code_bg: layer1,
                 selection: layer1.lerp(accent, 0.035),
                 overlay_shadow: Shadow::new(0., 10., 32., 0., Color::rgba(0, 0, 0, 108)),
@@ -147,7 +147,7 @@ impl Palette {
                 composer_fill: dialog_fill,
                 dialog_fill,
                 field_fill: Color::rgb(241, 242, 245),
-                inline_code_bg: layer2,
+                inline_code: Color::rgb(54, 78, 127),
                 code_bg: layer1,
                 selection: layer1.lerp(accent, 0.10),
                 overlay_shadow: Shadow::new(0., 10., 30., 0., Color::rgba(31, 35, 48, 40)),

@@ -28,6 +28,15 @@ struct Runtime {
     _alias: Option<tempfile::TempDir>,
 }
 
+fn server_checkout(desktop: &Path) -> PathBuf {
+    // Never fall through to a different checkout if the matching build is missing.
+    desktop.with_file_name(if desktop.ends_with("nuo-desktop-local") {
+        "nuo-server-local"
+    } else {
+        "nuo-server"
+    })
+}
+
 fn executable() -> Result<PathBuf, String> {
     let name = format!("nuo-server{}", std::env::consts::EXE_SUFFIX);
     let exe = std::env::current_exe().map_err(|e| format!("Cannot locate Desktop: {e}"))?;
@@ -36,8 +45,8 @@ fn executable() -> Result<PathBuf, String> {
         .ok_or("Cannot locate the Desktop installation.")?;
     let (path, missing) = if cfg!(debug_assertions) && !bin.ends_with("bin") {
         (
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../nuo-server/target/debug")
+            server_checkout(Path::new(env!("CARGO_MANIFEST_DIR")))
+                .join("target/debug")
                 .join(name),
             "Build the matching nuo-server debug binary in the adjacent checkout.",
         )

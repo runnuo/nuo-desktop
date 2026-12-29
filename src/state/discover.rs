@@ -1,9 +1,10 @@
-//! State transitions shared by provider setup and the extension browser.
+//! Workspace navigation, extension discovery and provider setup.
 mod connections;
 use super::{ActiveBackendKind, AppState, BackendCmd, ProviderKey, TextBuf, UserAction};
 use crate::backend::catalog::{Catalog, CatalogKind, Entry};
 pub use connections::{ConnectionAction, ConnectionInfo, ConnectionList, ConnectionTarget};
-use nuo_protocol::{PluginAdmission, PluginInventory};
+#[cfg(test)]
+use nuo_protocol::PluginAdmission;
 use optics_app::ui::patterns::ToastLevel;
 use uuid::Uuid;
 
@@ -15,6 +16,8 @@ pub enum DiscoverFilter {
     Tools,
     Agents,
     Workflows,
+    Skills,
+    Bundles,
     Scenarios,
     Installed,
 }
@@ -25,6 +28,7 @@ pub enum DiscoverStep {
     Closed,
     Browse,
     Connections,
+    Workflows,
     ChooseProvider,
     PickModel,
     Rename,
@@ -34,11 +38,38 @@ pub enum DiscoverStep {
     Models,
 }
 
+/// The main surface stays selected while a review or connection dialog is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoverPage {
+    Marketplace,
+    Connections,
+    Workflows,
+}
+
+impl DiscoverPage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Marketplace => "Marketplace",
+            Self::Connections => "Connections",
+            Self::Workflows => "Workflows",
+        }
+    }
+
+    pub fn query_mut(self, discover: &mut Discover) -> &mut TextBuf {
+        match self {
+            Self::Marketplace => &mut discover.query,
+            Self::Connections => &mut discover.connection_query,
+            Self::Workflows => &mut discover.workflow_query,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiscoverAction {
     Open(DiscoverFilter),
     Resume,
     Connections,
+    Workflows,
     AddConnection,
     PickModel,
     Pick(String, String),
@@ -58,6 +89,7 @@ pub enum DiscoverAction {
     ToggleDetails(usize),
     CopyDigest(usize),
     ConfirmReview,
+    RemovePackage,
     Connect,
     Model(String),
     EditKey,
@@ -77,6 +109,8 @@ pub struct DiscoverItem {
     pub publisher: String,
     pub endpoint: String,
     pub permissions: Vec<String>,
+    pub files: Vec<String>,
+    pub exports: Vec<String>,
     pub status: String,
     pub cta: String,
     pub filter: DiscoverFilter,
@@ -109,6 +143,7 @@ pub struct Discover {
     pub focus_search: bool,
     pub key: TextBuf,
     pub connection_query: TextBuf,
+    pub workflow_query: TextBuf,
     pub connection_name: TextBuf,
     pub connections: Option<ConnectionList>,
     pub focus_name: bool,
@@ -130,6 +165,8 @@ pub struct Discover {
     shortcut: bool,
     installed: Vec<Installed>,
     plan: Vec<Package>,
+    pub preview: Option<Box<Plan>>,
+    pub confirm_removal: bool,
 }
 
 impl Default for Discover {
@@ -144,6 +181,7 @@ impl Default for Discover {
             focus_search: false,
             key: TextBuf::new(8192, ""),
             connection_query: TextBuf::new(256, ""),
+            workflow_query: TextBuf::new(256, ""),
             connection_name: TextBuf::new(512, ""),
             connections: None,
             focus_name: false,
@@ -165,77 +203,22 @@ impl Default for Discover {
             shortcut: false,
             installed: vec![],
             plan: vec![],
+            preview: None,
+            confirm_removal: false,
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Installed {
-    kind: CatalogKind,
-    id: String,
-    version: String,
-    digest: Option<String>,
-    admission: PluginAdmission,
-    member: bool,
-}
-
-#[cfg(test)]
-impl Installed {
-    pub(crate) fn trusted(entry: &Entry) -> Self {
-        Self {
-            kind: entry.kind,
-            id: entry.id.clone(),
-            version: entry.version.clone(),
-            digest: Some(entry.digest.clone()),
-            admission: PluginAdmission::Trusted,
-            member: false,
-        }
-    }
-}
-
-pub fn inventory(plugins: &PluginInventory) -> Vec<Installed> {
-    plugins
-        .entries
-        .iter()
-        .map(|p| Installed {
-            kind: p.kind.into(),
-            id: p.id.clone(),
-            version: p.version.clone().unwrap_or_default(),
-            digest: p.digest.clone(),
-            admission: p.admission,
-            member: p.origin.is_some(),
-        })
-        .chain(plugins.extensions.iter().map(|r| Installed {
-            kind: CatalogKind::Extension,
-            id: r.metadata.id.clone(),
-            version: r.metadata.version.clone(),
-            digest: Some(r.digest.clone()),
-            admission: PluginAdmission::NotRequired,
-            member: false,
-        }))
-        .chain(plugins.bundles.iter().map(|r| Installed {
-            kind: CatalogKind::Workflow,
-            id: r.manifest.id.clone(),
-            version: r.manifest.version.clone(),
-            digest: Some(r.digest.clone()),
-            admission: PluginAdmission::NotRequired,
-            member: r.manifest.origin.is_some(),
-        }))
-        .collect()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Package {
-    pub entry: Entry,
-    pub before: Option<Installed>,
-}
+pub use nuo_host::marketplace::install::{Change, Installed, Package, Plan};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Operation {
     Browse {
         refresh: bool,
     },
-    Install(Vec<Package>),
+    Preview(Vec<Package>),
+    Remove(Installed),
+    Install(Vec<Package>, Option<Box<Plan>>),
     Connections,
     Manage {
         name: String,
@@ -246,7 +229,6 @@ pub enum Operation {
         entry: Box<Entry>,
         action: ProviderAction,
     },
-    Default,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -263,13 +245,7 @@ pub struct Request {
     pub op: Operation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InstallPhase {
-    Preparing,
-    Installing,
-    Verifying,
-}
-
+pub use nuo_host::marketplace::install::InstallPhase;
 /// The index refers to the immutable list shown at review time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstallProgress {
@@ -279,10 +255,11 @@ pub struct InstallProgress {
 
 #[derive(Debug)]
 pub enum Outcome {
-    Default(Option<(String, String)>),
     Browse(Catalog, Vec<Installed>),
     Progress(InstallProgress),
+    Preview(Box<Plan>),
     Installed(Vec<Installed>),
+    Removed(Vec<Installed>),
     Connections(ConnectionList),
     Selected(String, String),
 }
@@ -293,75 +270,16 @@ pub struct Reply {
     pub result: Result<Outcome, String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Change {
-    Install,
-    Update,
-    Approve,
-    Keep,
+trait Listing {
+    fn item(&self) -> DiscoverItem;
 }
-
-impl Package {
-    pub fn current(entry: &Entry, installed: &[Installed]) -> Option<Installed> {
-        installed
-            .iter()
-            // Multiple immutable revisions may coexist, even at one version.
-            .find(|p| {
-                p.id == entry.id
-                    && p.kind == entry.kind
-                    && (entry.kind.plugin().is_some()
-                        || (!p.member
-                            && p.digest.as_ref() == Some(&entry.digest)
-                            && p.version == entry.version))
-            })
-            .cloned()
-    }
-
-    pub fn change(&self) -> Result<Change, String> {
-        let Some(old) = &self.before else {
-            return Ok(Change::Install);
-        };
-        if self.entry.kind.plugin().is_none() {
-            return if Self::current(&self.entry, std::slice::from_ref(old)).is_some() {
-                Ok(Change::Keep)
-            } else {
-                Err("Refresh the catalog".into())
-            };
-        }
-        if old.member
-            || matches!(
-                old.admission,
-                PluginAdmission::Revoked | PluginAdmission::Invalid | PluginAdmission::Expired
-            )
-        {
-            return Err("Manage in Server".into());
-        }
-        let Some(digest) = &old.digest else {
-            return Err("Missing digest".into());
-        };
-        if digest == &self.entry.digest {
-            return match old.admission {
-                PluginAdmission::Trusted | PluginAdmission::NotRequired => Ok(Change::Keep),
-                PluginAdmission::Pending | PluginAdmission::DigestChanged => Ok(Change::Approve),
-                _ => Err("Manage in Server".into()),
-            };
-        }
-        let newer = semver::Version::parse(&self.entry.version)
-            .ok()
-            .zip(semver::Version::parse(&old.version).ok())
-            .is_some_and(|(new, old)| new.cmp_precedence(&old).is_gt());
-        if newer {
-            Ok(Change::Update)
-        } else {
-            Err("Version conflict".into())
-        }
-    }
+impl Listing for Package {
     fn item(&self) -> DiscoverItem {
         let e = &self.entry;
         let provider = e.kind == CatalogKind::Provider;
         let (status, cta, enabled) = match self.change() {
-            Ok(Change::Keep) if e.kind == CatalogKind::Extension => {
-                ("Installed".into(), "Open Server", true)
+            Ok(Change::Keep) if matches!(e.kind, CatalogKind::Bundle | CatalogKind::Skill) => {
+                ("Installed".into(), "Review", true)
             }
             Ok(Change::Keep) if e.kind == CatalogKind::Workflow => {
                 ("Installed".into(), "Configure", true)
@@ -387,7 +305,18 @@ impl Package {
             digest: e.digest.clone(),
             publisher: e.publisher.clone(),
             endpoint: e.endpoint.clone(),
-            permissions: e.permissions.clone(),
+            permissions: e
+                .permissions
+                .iter()
+                .cloned()
+                .chain(
+                    e.required_agents
+                        .iter()
+                        .map(|id| format!("Required agent · {id}")),
+                )
+                .collect(),
+            files: e.files.iter().map(|f| f.path.clone()).collect(),
+            exports: e.exports.clone(),
             status,
             cta: cta.into(),
             enabled,
@@ -395,7 +324,9 @@ impl Package {
                 CatalogKind::Provider => DiscoverFilter::Providers,
                 CatalogKind::Tool => DiscoverFilter::Tools,
                 CatalogKind::Agent => DiscoverFilter::Agents,
-                CatalogKind::Workflow | CatalogKind::Extension => DiscoverFilter::Workflows,
+                CatalogKind::Workflow => DiscoverFilter::Workflows,
+                CatalogKind::Skill => DiscoverFilter::Skills,
+                CatalogKind::Bundle => DiscoverFilter::Bundles,
             },
         }
     }
@@ -444,13 +375,39 @@ impl Discover {
     }
 
     pub fn active(&self) -> bool {
-        self.step != DiscoverStep::Closed
+        self.page().is_some()
+    }
+
+    pub fn page(&self) -> Option<DiscoverPage> {
+        match self.step {
+            DiscoverStep::Closed => None,
+            DiscoverStep::Workflows => Some(DiscoverPage::Workflows),
+            DiscoverStep::Connections => Some(DiscoverPage::Connections),
+            _ if self.in_connections => Some(DiscoverPage::Connections),
+            _ => Some(DiscoverPage::Marketplace),
+        }
+    }
+
+    pub fn clear_search(&mut self) -> bool {
+        let Some(page) = self.page() else {
+            return false;
+        };
+        let query = page.query_mut(self);
+        if query.as_str().is_empty() {
+            return false;
+        }
+        query.set("");
+        self.focus_search = true;
+        true
     }
 
     pub fn modal(&self) -> bool {
         !matches!(
             self.step,
-            DiscoverStep::Closed | DiscoverStep::Browse | DiscoverStep::Connections
+            DiscoverStep::Closed
+                | DiscoverStep::Browse
+                | DiscoverStep::Connections
+                | DiscoverStep::Workflows
         )
     }
 
@@ -458,7 +415,10 @@ impl Discover {
     pub fn leave(&mut self) {
         let filter = self.filter;
         let query = self.query.as_str().into_owned();
+        // Home can reuse verified artwork after leaving the marketplace.
+        let artwork = self.artwork.take();
         *self = Self::default();
+        self.artwork = artwork;
         self.filter = filter;
         self.query.set(&query);
     }
@@ -472,6 +432,8 @@ impl Discover {
         self.requested_provider = None;
         self.selected = None;
         self.plan.clear();
+        self.preview = None;
+        self.confirm_removal = false;
         self.review.clear();
         self.expanded_package = None;
         self.key = TextBuf::new(8192, "");
@@ -490,7 +452,7 @@ impl Discover {
                 (self.in_connections && matches!(op, Operation::Connections)).then_some(id);
         }
         self.busy = true;
-        self.progress = matches!(&op, Operation::Install(packages) if !packages.is_empty())
+        self.progress = matches!(&op, Operation::Install(packages,_) if !packages.is_empty())
             .then_some(InstallProgress {
                 phase: InstallPhase::Preparing,
                 index: 0,
@@ -535,6 +497,22 @@ impl Discover {
         self.installed = installed;
     }
 
+    pub fn removable(&self) -> Option<&Installed> {
+        let item = self.preview.as_ref()?.items.last()?;
+        item.before.as_ref().filter(|before| {
+            matches!(before.kind, CatalogKind::Skill | CatalogKind::Bundle)
+                && before.digest.is_some()
+        })
+    }
+
+    pub fn needs_preview(&self) -> bool {
+        self.preview.is_none()
+            && self
+                .plan
+                .iter()
+                .any(|p| matches!(p.entry.kind, CatalogKind::Skill | CatalogKind::Bundle))
+    }
+
     pub fn can_connect_provider(&self) -> bool {
         self.plan.last().is_some_and(|package| {
             package.entry.kind == CatalogKind::Provider && package.change() == Ok(Change::Keep)
@@ -548,73 +526,23 @@ impl Discover {
             .find(|item| item.id == id && item.enabled)
             .cloned()
             .ok_or("Package unavailable. Refresh the catalog.")?;
-        let entries = &self
-            .catalog
-            .as_ref()
-            .ok_or("Open Extensions first.")?
-            .entries;
-        let key = package_id(id);
-        let entry = entries
-            .iter()
-            .find(|e| e.id == key)
-            .ok_or("Missing extension.")?;
-        let mut plan = Vec::new();
-        // Only agent installs include a reviewed tool approval plan. A
-        // workflow installation is always a single immutable revision.
-        if entry.kind == CatalogKind::Agent {
-            for dependency in &entry.dependencies {
-                let tool = entries
-                    .iter()
-                    .find(|e| e.kind == CatalogKind::Tool && e.id == *dependency)
-                    .ok_or_else(|| format!("Required tool {dependency} is missing."))?;
-                plan.push(Package {
-                    entry: tool.clone(),
-                    before: Package::current(tool, &self.installed),
-                });
-            }
+        let catalog = self.catalog.as_ref().ok_or("Open Marketplace first.")?;
+        let plan: Vec<_> = catalog
+            .resolve(package_id(id))?
+            .into_iter()
+            .map(|entry| Package {
+                entry: entry.clone(),
+                before: Package::current(entry, &self.installed),
+            })
+            .collect();
+        for package in &plan {
+            package
+                .change()
+                .map_err(|why| format!("{} · {why}", package.entry.name))?;
         }
-        plan.push(Package {
-            entry: entry.clone(),
-            before: Package::current(entry, &self.installed),
-        });
-        for p in &plan {
-            p.change()
-                .map_err(|why| format!("{} · {why}", p.entry.name))?;
-        }
+        self.preview = None;
+        self.confirm_removal = false;
         self.review = plan.iter().map(Package::item).collect();
-        if entry.kind.plugin().is_none()
-            && let Some(item) = self.review.last_mut()
-        {
-            let setup = if entry.kind == CatalogKind::Extension {
-                "Activate members separately in Server, then configure schedules in Workflows."
-            } else {
-                "Configure this workflow in Workflows."
-            };
-            item.permissions.insert(0, setup.into());
-            for id in &entry.dependencies {
-                let status = match self
-                    .installed
-                    .iter()
-                    .find(|p| p.kind == CatalogKind::Tool && p.id == *id)
-                {
-                    Some(p)
-                        if matches!(
-                            p.admission,
-                            PluginAdmission::Trusted | PluginAdmission::NotRequired
-                        ) =>
-                    {
-                        "installed"
-                    }
-                    Some(_) => "review approval in Server",
-                    None => "install separately in Extensions → Tools",
-                };
-                item.permissions
-                    .push(format!("Required tool · {id} · {status}"));
-            }
-            for id in &entry.required_agents {
-                item.permissions.push(format!("Required agent · {id}"));
-            }
-        }
         self.selected = Some(selected);
         self.plan = plan;
         self.step = DiscoverStep::Review;
@@ -638,19 +566,48 @@ impl Discover {
 }
 
 impl AppState {
+    pub fn supports_workflows(&self) -> bool {
+        matches!(
+            self.active_kind(),
+            Some(ActiveBackendKind::LocalDaemon | ActiveBackendKind::Remote)
+        )
+    }
+
     pub fn supports_extension_install(&self) -> bool {
         self.is_local() || self.active_kind() == Some(ActiveBackendKind::LocalDaemon)
     }
 
     pub fn extension_install_blocker(&self) -> Option<&'static str> {
         if !self.supports_extension_install() {
-            Some("Use Standalone or a local Socket connection to install extensions.")
+            Some("Use Standalone or a local Socket connection to install packages.")
         } else if !self.is_idle() || self.session.first_prompt.is_some() {
-            Some("Finish the current turn before installing extensions.")
+            Some("Finish the current turn before installing packages.")
         } else {
             None
         }
     }
+}
+
+fn enter_page(state: &mut AppState) {
+    super::reducer::close_modals(state);
+    super::reducer::close_palette(state);
+    state.local_provider = Default::default();
+    state.find.open = false;
+    state.focus_draft = false;
+    state.discover.focus_search = true;
+}
+
+fn open_workflows(state: &mut AppState, package: Option<&str>) {
+    let d = &mut state.discover;
+    if d.step != DiscoverStep::Workflows {
+        // Retire pending catalog and account reads before switching pages.
+        d.leave();
+        d.step = DiscoverStep::Workflows;
+    }
+    if let Some(id) = package {
+        d.workflow_query.set(id);
+    }
+    enter_page(state);
 }
 
 pub fn apply(state: &mut AppState, action: DiscoverAction) -> Vec<BackendCmd> {
@@ -697,6 +654,7 @@ pub fn apply(state: &mut AppState, action: DiscoverAction) -> Vec<BackendCmd> {
                 action,
                 A::Resume
                     | A::Connections
+                    | A::Workflows
                     | A::PickModel
                     | A::Open(_)
                     | A::Filter(_)
@@ -708,24 +666,21 @@ pub fn apply(state: &mut AppState, action: DiscoverAction) -> Vec<BackendCmd> {
         return vec![];
     }
     let owner = state.active_kind() == Some(ActiveBackendKind::LocalDaemon);
+    let workflows = state.supports_workflows();
     let blocker = state.extension_install_blocker();
     let connection_blocker =
         blocker.map(|_| "Finish the current turn before changing connections.");
     let d = &mut state.discover;
     match action {
+        A::Workflows if workflows && !d.modal() => open_workflows(state, None),
         A::Connections | A::PickModel if !d.modal() || d.step == DiscoverStep::PickModel => {
-            super::reducer::close_modals(state);
-            super::reducer::close_palette(state);
-            state.local_provider = Default::default();
-            state.find.open = false;
-            state.focus_draft = false;
+            enter_page(state);
             let d = &mut state.discover;
             d.connection_query.set("");
             d.connections = None;
             d.pending = None;
             d.busy = false;
             d.show_connections();
-            d.focus_search = true;
             if owner {
                 if action == A::PickModel {
                     d.step = DiscoverStep::PickModel;
@@ -737,11 +692,7 @@ pub fn apply(state: &mut AppState, action: DiscoverAction) -> Vec<BackendCmd> {
             if !d.modal() || d.step == DiscoverStep::ChooseProvider =>
         {
             let was_open = d.step == DiscoverStep::Browse;
-            super::reducer::close_modals(state);
-            super::reducer::close_palette(state);
-            state.local_provider = Default::default();
-            state.find.open = false;
-            state.focus_draft = false;
+            enter_page(state);
             let d = &mut state.discover;
             if !was_open {
                 d.browse();
@@ -754,7 +705,6 @@ pub fn apply(state: &mut AppState, action: DiscoverAction) -> Vec<BackendCmd> {
                     DiscoverFilter::Providers
                 };
             }
-            d.focus_search = true;
             d.shortcut = action == A::Goat;
             if !was_open {
                 return d.request(Operation::Browse { refresh: false });
@@ -767,7 +717,9 @@ pub fn apply(state: &mut AppState, action: DiscoverAction) -> Vec<BackendCmd> {
             d.leave();
             state.focus_draft = true;
         }
-        A::Back if d.connections_page() && d.modal() => return d.back_to_connections(),
+        A::Back if d.page() == Some(DiscoverPage::Connections) && d.modal() => {
+            return d.back_to_connections();
+        }
         A::Back if d.modal() => {
             // A failed install may already have installed some dependencies.
             let refresh = d.step != DiscoverStep::Review || d.error.is_some();
@@ -801,6 +753,17 @@ pub fn apply(state: &mut AppState, action: DiscoverAction) -> Vec<BackendCmd> {
         A::Review(id) if d.step == DiscoverStep::Browse => {
             if let Err(error) = d.choose(&id) {
                 d.error = Some(error);
+            } else if owner
+                && d.plan.last().is_some_and(|pkg| {
+                    pkg.entry.kind == CatalogKind::Workflow && pkg.change() == Ok(Change::Keep)
+                })
+            {
+                // Configure navigates to an already installed revision. Setup
+                // and its permission review still require explicit user actions.
+                open_workflows(state, Some(&id));
+                return super::reducer::apply_action(state, UserAction::RefreshPlugins);
+            } else if blocker.is_none() && d.needs_preview() {
+                return d.request(Operation::Preview(d.plan.clone()));
             } else if blocker.is_none() && d.can_connect_provider() {
                 return d.request(Operation::Connections);
             }
@@ -815,13 +778,26 @@ pub fn apply(state: &mut AppState, action: DiscoverAction) -> Vec<BackendCmd> {
         {
             return vec![BackendCmd::CopyToClipboard(package.digest.clone())];
         }
-        A::ConfirmReview if d.step == DiscoverStep::Review && !d.plan.is_empty() => {
+        A::RemovePackage if owner && blocker.is_none() && d.step == DiscoverStep::Review => {
+            if let Some(package) = d.removable().cloned() {
+                if d.confirm_removal {
+                    return d.request(Operation::Remove(package));
+                }
+                d.confirm_removal = true;
+            }
+        }
+        A::ConfirmReview
+            if !d.confirm_removal && d.step == DiscoverStep::Review && !d.plan.is_empty() =>
+        {
             if let Some(message) = blocker {
                 d.error = Some(message.into());
             } else if d.can_connect_provider() {
                 return d.request(Operation::Connections);
             } else {
-                return d.request(Operation::Install(d.plan.clone()));
+                if d.needs_preview() {
+                    return d.request(Operation::Preview(d.plan.clone()));
+                }
+                return d.request(Operation::Install(d.plan.clone(), d.preview.clone()));
             }
         }
         _ if owner => return d.apply_connection(action, connection_blocker),
@@ -861,9 +837,6 @@ pub fn receive(state: &mut AppState, reply: Reply) -> Vec<BackendCmd> {
                 d.progress = Some(progress);
             }
         }
-        Outcome::Default(route) => {
-            state.plugin_model = route;
-        }
         Outcome::Browse(catalog, installed) => {
             d.source = catalog.source_label();
             if d.artwork
@@ -884,6 +857,24 @@ pub fn receive(state: &mut AppState, reply: Reply) -> Vec<BackendCmd> {
                 return apply(state, DiscoverAction::Review("commandcode-goat".into()));
             }
         }
+        Outcome::Preview(plan) => {
+            for (package, item) in d.plan.iter_mut().zip(&plan.items) {
+                package.before = item.before.clone();
+            }
+            d.review = d.plan.iter().map(Package::item).collect();
+            d.preview = Some(plan);
+        }
+        Outcome::Removed(installed) => {
+            let message = if d.removable().is_some_and(|p| p.kind == CatalogKind::Bundle) {
+                "Bundle receipt removed. Member packages remain installed."
+            } else {
+                "Skill uninstalled"
+            };
+            d.browse();
+            d.set_inventory(installed);
+            state.toast(message, ToastLevel::Success);
+            return vec![BackendCmd::RefreshPlugins];
+        }
         Outcome::Installed(installed) => {
             let Some(pkg) = d.plan.pop() else {
                 return vec![];
@@ -900,29 +891,20 @@ pub fn receive(state: &mut AppState, reply: Reply) -> Vec<BackendCmd> {
                     _ => "Installed. Add a connection anytime.",
                 },
                 CatalogKind::Agent => {
-                    state.selected_role = Some(pkg.entry.id);
+                    state
+                        .choices
+                        .select(crate::state::conversation::Target::Agent(pkg.entry.id));
                     commands.push(BackendCmd::SaveConfig(state.config_snapshot()));
                     "Agent selected for new threads"
                 }
                 CatalogKind::Tool => "Plugin installed",
-                CatalogKind::Workflow | CatalogKind::Extension => {
-                    let (tab, message) = if pkg.entry.kind == CatalogKind::Extension {
-                        (
-                            super::PluginTab::Server,
-                            "Extension installed. Activate members in Server.",
-                        )
-                    } else {
-                        (
-                            super::PluginTab::Workflows,
-                            "Workflow installed. Configure it in Workflows.",
-                        )
-                    };
-                    commands.extend(super::reducer::apply_action(
-                        state,
-                        UserAction::OpenPluginTab(tab),
-                    ));
-                    message
+                CatalogKind::Workflow => {
+                    state.server_plugins_loading = true;
+                    open_workflows(state, Some(&pkg.entry.id));
+                    "Workflow installed. Configure it in Workflows."
                 }
+                CatalogKind::Skill => "Skill installed in the user skill directory",
+                CatalogKind::Bundle => "Bundle installed. Configure workflows separately.",
             };
             state.toast(message, ToastLevel::Success);
             return commands;

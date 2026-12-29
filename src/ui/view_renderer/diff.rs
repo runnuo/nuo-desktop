@@ -1,19 +1,22 @@
-//! Native diff layouts share one line comparison and summary.
+//! Native diff layouts backed by `ViewStage`'s precomputed zero-copy line diff cache.
+
 use nuo_ui_view::{PatchOp, UiNode};
-use optics_app::ui::{Align, Color, FontFamily, Frame};
+use optics_app::ui::{Color, FontFamily, Frame};
 
 use crate::platform::plugins::Diff;
 use crate::ui::layout::{metric, text};
+use crate::ui::stage::ViewStage;
+use crate::ui::stage::cache::{DiffKind, DiffSpan};
 use crate::ui::theme::Palette;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DiffKind {
-    Context,
-    Remove,
-    Add,
-}
-
-pub(super) fn render(f: &mut Frame<'_>, p: &Palette, node: &UiNode, layout: Diff, width: f32) {
+pub(super) fn render(
+    f: &mut Frame<'_>,
+    p: &Palette,
+    node: &UiNode,
+    layout: Diff,
+    width: f32,
+    stage: &ViewStage,
+) {
     let UiNode::Diff {
         path,
         op,
@@ -32,17 +35,17 @@ pub(super) fn render(f: &mut Frame<'_>, p: &Palette, node: &UiNode, layout: Diff
         PatchOp::Edit => ("M", p.accent),
         PatchOp::Delete => ("D", p.danger),
     };
-    let diff_lines = compute_line_diff(old, new);
-    let added = diff_lines
+    let diff_spans = stage.diff_spans(old, new);
+    let added = diff_spans
         .iter()
-        .filter(|(kind, _)| *kind == DiffKind::Add)
+        .filter(|span| span.kind == DiffKind::Add)
         .count();
-    let removed = diff_lines
+    let removed = diff_spans
         .iter()
-        .filter(|(kind, _)| *kind == DiffKind::Remove)
+        .filter(|span| span.kind == DiffKind::Remove)
         .count();
     f.column()
-        .cross(Align::Stretch)
+        .items_stretch()
         .bg(p.code_bg)
         .border(p.border_muted)
         .border_width(1.0)
@@ -84,17 +87,18 @@ pub(super) fn render(f: &mut Frame<'_>, p: &Palette, node: &UiNode, layout: Diff
                 });
             f.row().height(1.0).bg(p.border_muted).show(|_| {});
             if layout == Diff::Split && width >= 500.0 {
-                render_split(f, p, &diff_lines, width);
+                render_split(f, p, old, new, &diff_spans, width);
             } else {
-                for (idx, (kind, line)) in diff_lines.iter().enumerate() {
+                for (idx, span) in diff_spans.iter().enumerate() {
                     f.push_id_int(idx as i64);
-                    let (prefix, fg, bg) = match kind {
+                    let (prefix, fg, bg) = match span.kind {
                         DiffKind::Context => ("  ", p.muted, Color::TRANSPARENT),
                         DiffKind::Remove => ("- ", p.danger, p.danger.with_alpha(24)),
                         DiffKind::Add => ("+ ", p.success, p.success.with_alpha(24)),
                     };
+                    let line = span.text(old, new);
                     f.row()
-                        .cross(Align::Stretch)
+                        .items_stretch()
                         .bg(bg)
                         .padding_xy(10.0, 1.0)
                         .show(|f| {
@@ -131,11 +135,12 @@ struct SplitRow<'a> {
 
 /// Keep context lines aligned even if a change replaces N lines with M.
 /// Each column advances independently until the next unchanged line.
-fn split_rows<'a>(lines: &[(DiffKind, &'a str)]) -> Vec<SplitRow<'a>> {
-    let mut rows = Vec::with_capacity(lines.len());
+fn split_rows<'a>(old: &'a str, new: &'a str, spans: &[DiffSpan]) -> Vec<SplitRow<'a>> {
+    let mut rows = Vec::with_capacity(spans.len());
     let (mut left, mut right) = (0, 0);
-    for &(kind, line) in lines {
-        match kind {
+    for &span in spans {
+        let line = span.text(old, new);
+        match span.kind {
             DiffKind::Context => {
                 rows.push(SplitRow {
                     left: Some(line),
@@ -164,11 +169,18 @@ fn split_rows<'a>(lines: &[(DiffKind, &'a str)]) -> Vec<SplitRow<'a>> {
     rows
 }
 
-fn render_split(f: &mut Frame<'_>, p: &Palette, lines: &[(DiffKind, &str)], width: f32) {
+fn render_split(
+    f: &mut Frame<'_>,
+    p: &Palette,
+    old: &str,
+    new: &str,
+    spans: &[DiffSpan],
+    width: f32,
+) {
     let cell_width = (width - 4.0) * 0.5;
-    for (idx, row) in split_rows(lines).into_iter().enumerate() {
+    for (idx, row) in split_rows(old, new, spans).into_iter().enumerate() {
         f.push_id_int(idx as i64);
-        f.row().gap(2.0).cross(Align::Stretch).show(|f| {
+        f.row().gap(2.0).items_stretch().show(|f| {
             for (side, line, marker, color) in [
                 ("before", row.left, "-", p.danger),
                 ("after", row.right, "+", p.success),
@@ -202,92 +214,17 @@ fn render_split(f: &mut Frame<'_>, p: &Palette, lines: &[(DiffKind, &str)], widt
     }
 }
 
-/// Exact LCS line diff (bounded for huge files so UI frames stay O(1) ms).
-fn compute_line_diff<'a>(old: &'a str, new: &'a str) -> Vec<(DiffKind, &'a str)> {
-    if old.is_empty() && !new.is_empty() {
-        return new.lines().map(|l| (DiffKind::Add, l)).collect();
-    }
-    if new.is_empty() && !old.is_empty() {
-        return old.lines().map(|l| (DiffKind::Remove, l)).collect();
-    }
-    let a: Vec<&str> = old.lines().collect();
-    let b: Vec<&str> = new.lines().collect();
-    let m = a.len();
-    let n = b.len();
-
-    if m.saturating_mul(n) > 160_000 {
-        let mut prefix = 0;
-        while prefix < m && prefix < n && a[prefix] == b[prefix] {
-            prefix += 1;
-        }
-        let mut suffix = 0;
-        while suffix < (m - prefix)
-            && suffix < (n - prefix)
-            && a[m - 1 - suffix] == b[n - 1 - suffix]
-        {
-            suffix += 1;
-        }
-        let mut out = Vec::new();
-        for line in &a[prefix.saturating_sub(2)..prefix] {
-            out.push((DiffKind::Context, *line));
-        }
-        for line in &a[prefix..m - suffix] {
-            out.push((DiffKind::Remove, *line));
-        }
-        for line in &b[prefix..n - suffix] {
-            out.push((DiffKind::Add, *line));
-        }
-        for line in &a[m - suffix..(m - suffix + 2).min(m)] {
-            out.push((DiffKind::Context, *line));
-        }
-        return out;
-    }
-
-    let mut dp = vec![vec![0u32; n + 1]; m + 1];
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
-    }
-
-    let mut out = Vec::with_capacity(m + n);
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < m && j < n {
-        if a[i] == b[j] {
-            out.push((DiffKind::Context, a[i]));
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            out.push((DiffKind::Remove, a[i]));
-            i += 1;
-        } else {
-            out.push((DiffKind::Add, b[j]));
-            j += 1;
-        }
-    }
-    while i < m {
-        out.push((DiffKind::Remove, a[i]));
-        i += 1;
-    }
-    while j < n {
-        out.push((DiffKind::Add, b[j]));
-        j += 1;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::stage::cache::compute_diff_spans;
 
     #[test]
     fn split_rows_align_changes_with_unequal_hunk_sizes() {
-        let lines = compute_line_diff("a\nb\nc\nd", "x\nc\ny\nz");
-        let rows = split_rows(&lines);
+        let old = "a\nb\nc\nd";
+        let new = "x\nc\ny\nz";
+        let spans = compute_diff_spans(old, new);
+        let rows = split_rows(old, new, &spans);
         let pairs = rows
             .iter()
             .map(|r| (r.left, r.right, r.context))
@@ -308,7 +245,11 @@ mod tests {
     fn lcs_diff_separates_multiple_hunks_cleanly() {
         let old = "a\nb\nc\nd\ne\n";
         let new = "a\nB\nc\nd\nE\n";
-        let diff = compute_line_diff(old, new);
+        let spans = compute_diff_spans(old, new);
+        let diff: Vec<_> = spans
+            .into_iter()
+            .map(|s| (s.kind, s.text(old, new)))
+            .collect();
         assert_eq!(
             diff,
             vec![

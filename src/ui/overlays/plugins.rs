@@ -1,67 +1,16 @@
-//! One entry point for local rendering preferences, server inventory and workflows.
+//! Local rendering preferences and server package inventory.
 //! Desktop manifests and daemon packages have distinct loaders and install paths.
 use super::{dialog, field_style};
 use crate::platform::plugins::{DesktopPluginChange, EXTENSION_HOST};
 use crate::state::discover::DiscoverAction;
 use crate::state::{ActiveBackendKind, AppState, PluginSummary, PluginTab, UserAction};
-use crate::ui::hints::Hint;
+use crate::ui::extension::{card, detail, heading, matches_extension, revision_heading, section};
 use crate::ui::layout::{metric, text};
-use crate::ui::{flex_spacer, theme, view_renderer, workflows};
+use crate::ui::{flex_spacer, theme};
 use nuo_protocol::{PluginAdmission, PluginKind};
 use optics_app::ui::patterns::DialogSize;
-use optics_app::ui::{Align, Color, FontFamily, Frame, Input, Style};
+use optics_app::ui::{Color, FontFamily, Frame, Input, Style};
 use optics_app::window::{FileDialog, FileFilter};
-
-fn heading(f: &mut Frame<'_>, label: &str) {
-    let p = theme::palette(f);
-    f.text(label)
-        .size(text::H3)
-        .weight(600.)
-        .color(p.text)
-        .ellipsis()
-        .flex(1.)
-        .show();
-}
-
-fn revision_heading(f: &mut Frame<'_>, name: &str, version: &str, digest: &str) {
-    let p = theme::palette(f);
-    f.row().items_center().gap(10.).show(|f| {
-        heading(f, name);
-        let short = digest.chars().take(12).collect::<String>();
-        f.text(&format!("{version} · {short}"))
-            .size(text::SMALL)
-            .color(p.faint)
-            .show();
-    });
-}
-
-fn detail(f: &mut Frame<'_>, label: &str) {
-    let p = theme::palette(f);
-    f.text(label)
-        .size(text::SMALL)
-        .color(p.muted)
-        .wrap(true)
-        .show();
-}
-
-fn section(f: &mut Frame<'_>, body: impl FnOnce(&mut Frame<'_>)) {
-    f.column()
-        .cross(Align::Stretch)
-        .gap(12.)
-        .padding_xy(2., 8.)
-        .show(body);
-}
-
-fn card(f: &mut Frame<'_>, body: impl FnOnce(&mut Frame<'_>)) {
-    let p = theme::palette(f);
-    f.column()
-        .cross(Align::Stretch)
-        .gap(10.)
-        .padding(16.)
-        .bg(p.bg_base)
-        .corner_radii(metric::RADIUS_LG)
-        .show(body);
-}
 
 enum InstallKind {
     Display,
@@ -186,8 +135,8 @@ fn desktop(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction
             if f.icon_action("copy_plugins_path", icons.copy)
                 .style(Style::new().with_fg(p.muted))
                 .size(26., 26.)
+                .tooltip("Copy display plugin folder")
                 .show()
-                .hint(&state.hints, "Copy display plugin folder")
                 .clicked
             {
                 actions.push(UserAction::CopyText(path.to_string()));
@@ -271,17 +220,15 @@ fn desktop(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction
 
 pub(super) fn settings(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction>) {
     desktop(state, f, actions);
-    let socket = state.active_kind() == Some(ActiveBackendKind::LocalDaemon);
-    let (title, tab) = if socket {
-        (
-            format!("Server plugins ({})", state.server_plugins.len()),
-            PluginTab::Server,
-        )
-    } else {
-        ("Workflows".to_owned(), PluginTab::Workflows)
-    };
+    if state.active_kind() != Some(ActiveBackendKind::LocalDaemon) {
+        unavailable(state, f, actions);
+        return;
+    }
     f.row().items_center().gap(8.).show(|f| {
-        heading(f, &title);
+        heading(
+            f,
+            &format!("Server plugins ({})", state.server_plugins.len()),
+        );
         if f.action("Manage…")
             .id("settings_manage_plugins")
             .icon(state.icons.right)
@@ -290,16 +237,10 @@ pub(super) fn settings(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Ve
             .show()
             .clicked
         {
-            actions.push(UserAction::OpenPluginTab(tab));
+            actions.push(UserAction::OpenPluginTab(PluginTab::Server));
         }
     });
-    if socket {
-        plugin_rows(state, "", f, actions);
-    } else if state.active_kind() == Some(ActiveBackendKind::Remote) {
-        detail(f, "WebSocket only exposes shared workflow actions.");
-    } else {
-        detail(f, "Choose Client mode to connect to a server.");
-    }
+    plugin_rows(state, "", f, actions);
 }
 
 pub(super) fn modal(
@@ -320,19 +261,11 @@ pub(super) fn modal(
             let p = theme::palette(f);
             let tab = state.plugin_tab;
             let kind = state.active_kind();
-            let available = match tab {
-                PluginTab::Desktop => true,
-                PluginTab::Server => kind == Some(ActiveBackendKind::LocalDaemon),
-                PluginTab::Workflows => matches!(
-                    kind,
-                    Some(ActiveBackendKind::Remote | ActiveBackendKind::LocalDaemon)
-                ),
-            };
+            let can_manage_server = kind == Some(ActiveBackendKind::LocalDaemon);
             f.row().items_center().gap(4.).show(|f| {
                 for (item, icon, label) in [
                     (PluginTab::Desktop, icons.layers, "Desktop"),
                     (PluginTab::Server, icons.plug, "Server"),
-                    (PluginTab::Workflows, icons.branch, "Workflows"),
                 ] {
                     let selected = item == tab;
                     let style = Style::new()
@@ -366,7 +299,7 @@ pub(super) fn modal(
                 };
                 f.text(connection).size(text::SMALL).color(p.muted).show();
                 f.spacer(6.);
-                if f.action("Marketplace")
+                if f.action("Browse marketplace")
                     .icon(icons.extensions)
                     .primary()
                     .height(34.)
@@ -379,28 +312,39 @@ pub(super) fn modal(
             let id = match tab {
                 PluginTab::Desktop => "desktop_plugins_scroll",
                 PluginTab::Server => "plugins_scroll",
-                PluginTab::Workflows => "workflows_scroll",
             };
-            if tab != PluginTab::Desktop && available {
+            if tab == PluginTab::Server && can_manage_server {
                 toolbar(state, f, actions);
             }
-            let query = state.plugin_search_buf.as_str().trim().to_lowercase();
             f.scroll_area(id).flex(1.).show(|f| {
                 f.column()
-                    .cross(Align::Stretch)
+                    .items_stretch()
                     .gap(14.)
                     .padding_xy(2., 6.)
                     .show(|f| match tab {
                         PluginTab::Desktop => desktop(state, f, actions),
-                        _ if !available => unavailable(state, f, actions),
-                        PluginTab::Server => server(state, &query, f, actions),
-                        PluginTab::Workflows => workflow_list(state, &query, f, actions),
+                        PluginTab::Server if can_manage_server => {
+                            let query = state.plugin_search_buf.as_str().trim().to_lowercase();
+                            server(state, &query, f, actions);
+                        }
+                        PluginTab::Server => unavailable(state, f, actions),
                     });
             });
         },
     );
     if matches!(out, Some((true, _))) {
         actions.push(UserAction::TogglePluginsDrawer);
+    }
+}
+
+fn workflows_link(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction>) {
+    if f.action("View workflows")
+        .icon(state.icons.branch)
+        .height(30.)
+        .show()
+        .clicked
+    {
+        actions.push(UserAction::Discover(DiscoverAction::Workflows));
     }
 }
 
@@ -426,15 +370,9 @@ fn unavailable(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction
                 "In Client mode, use Socket to manage plugins and workflows or WebSocket to run shared actions."
             },
         );
-        f.row().items_center().gap(8.).show(|f| {
-            if websocket
-                && f.action("View workflows")
-                    .icon(icons.branch)
-                    .height(30.)
-                    .show()
-                    .clicked
-            {
-                actions.push(UserAction::OpenPluginTab(PluginTab::Workflows));
+        f.wrap().items_center().gap(8.).row_gap(8.).show(|f| {
+            if websocket {
+                workflows_link(state, f, actions);
             }
             if f.action("Run mode and servers")
                 .icon(icons.plug)
@@ -452,15 +390,10 @@ fn toolbar(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction
     let p = theme::palette(f);
     let icons = state.icons;
     let busy = state.server_plugins_loading;
-    let server = state.plugin_tab == PluginTab::Server;
     f.row().items_center().gap(8.).show(|f| {
         f.field("plugin_search", &mut state.plugin_search_buf)
             .leading(icons.search, 15.)
-            .placeholder(if server {
-                "Search packages, tools and agents…"
-            } else {
-                "Search workflows and schedules…"
-            })
+            .placeholder("Search packages, tools and agents…")
             .height(34.)
             .style(field_style(&p))
             .flex(1.)
@@ -476,72 +409,36 @@ fn toolbar(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction
         {
             actions.push(UserAction::RefreshPlugins);
         }
-        if server
-            && f.action("Install folder…")
-                .id("plugins_install")
-                .style(Style::new().with_fg(p.accent))
-                .subtle()
-                .icon(icons.folder)
-                .height(30.)
-                .disabled(busy)
-                .show()
-                .clicked
+        if f.action("Install folder…")
+            .id("plugins_install")
+            .style(Style::new().with_fg(p.accent))
+            .subtle()
+            .icon(icons.folder)
+            .height(30.)
+            .disabled(busy)
+            .show()
+            .clicked
         {
             choose_install_source(state, actions, InstallKind::Server);
         }
     });
-    if server {
-        f.row().items_center().gap(4.).show(|f| {
-            for (label, kind) in [
-                ("Reload providers", PluginKind::Provider),
-                ("Reload tools", PluginKind::Tool),
-                ("Reload agents", PluginKind::Agent),
-            ] {
-                if f.action(label)
-                    .subtle()
-                    .height(metric::ROW)
-                    .disabled(busy)
-                    .show()
-                    .clicked
-                {
-                    actions.push(UserAction::ReloadPlugins(kind));
-                }
+    f.row().items_center().gap(4.).show(|f| {
+        for (label, kind) in [
+            ("Reload providers", PluginKind::Provider),
+            ("Reload tools", PluginKind::Tool),
+            ("Reload agents", PluginKind::Agent),
+        ] {
+            if f.action(label)
+                .subtle()
+                .height(metric::ROW)
+                .disabled(busy)
+                .show()
+                .clicked
+            {
+                actions.push(UserAction::ReloadPlugins(kind));
             }
-        });
-    }
-}
-
-fn matches_extension(
-    query: &str,
-    id: &str,
-    name: &str,
-    description: Option<&str>,
-    keywords: &[String],
-) -> bool {
-    [id, name, description.unwrap_or_default()]
-        .into_iter()
-        .chain(keywords.iter().map(String::as_str))
-        .any(|field| field.to_lowercase().contains(query))
-}
-
-#[cfg(test)]
-#[test]
-fn extensions_are_searchable_by_purpose() {
-    assert!(matches_extension(
-        "public",
-        "web",
-        "Web",
-        Some("Read Public pages"),
-        &[]
-    ));
-    assert!(matches_extension(
-        "search",
-        "web",
-        "Web",
-        None,
-        &["Search".into()]
-    ));
-    assert!(!matches_extension("shell", "web", "Web", None, &[]));
+        }
+    });
 }
 
 fn admission_label(admission: PluginAdmission) -> &'static str {
@@ -790,154 +687,11 @@ fn server(state: &AppState, query: &str, f: &mut Frame<'_>, actions: &mut Vec<Us
     }
     f.row().items_center().gap(8.).show(|f| {
         heading(f, &format!("Server plugins ({})", plugins.len()));
+        if !state.revisions.is_empty() {
+            workflows_link(state, f, actions);
+        }
     });
     plugin_rows(state, query, f, actions);
-}
-
-fn workflow_list(
-    state: &mut AppState,
-    query: &str,
-    f: &mut Frame<'_>,
-    actions: &mut Vec<UserAction>,
-) {
-    let p = theme::palette(f);
-    let mut found = false;
-    if state.active_kind() == Some(ActiveBackendKind::Remote) {
-        detail(f, "WebSocket only exposes shared workflow actions.");
-    }
-    use nuo_protocol::plugin::bundle::Operation;
-    if state.active_kind() == Some(ActiveBackendKind::LocalDaemon) {
-        workflows::workflow_management(f, state, actions);
-    }
-    if let Some(view) = &state.extension_result {
-        view_renderer::render(
-            f,
-            "plugin-result",
-            view,
-            view_renderer::ViewContext {
-                state: &state.session.ui_view_state,
-                plugins: &state.desktop_plugins,
-            },
-            560.0,
-            actions,
-        );
-    }
-    let revisions = state.revisions.clone();
-    for revision in &revisions {
-        let m = &revision.manifest;
-        if !matches_extension(
-            query,
-            &m.id,
-            &m.name,
-            m.description.as_deref(),
-            &m.metadata.keywords,
-        ) && !state.bindings.iter().any(|b| {
-            b.revision.digest == revision.digest && b.schedule.to_lowercase().contains(query)
-        }) {
-            continue;
-        }
-        found = true;
-        section(f, |f| {
-            revision_heading(f, &m.name, &m.version, &revision.digest);
-            if let Some(description) = &m.description {
-                f.text(description)
-                    .size(text::SMALL)
-                    .color(p.muted)
-                    .wrap(true)
-                    .show();
-            }
-            card(f, |f| {
-                detail(f, &m.orchestration.execution().lines().join("\n"))
-            });
-            if state.active_kind() == Some(ActiveBackendKind::LocalDaemon)
-                && m.setup_trigger().is_some()
-            {
-                workflows::workflow_setup(f, state, revision, actions);
-            }
-            for b in state
-                .bindings
-                .iter()
-                .filter(|b| b.revision.digest == revision.digest)
-            {
-                f.wrap().gap(6.0).row_gap(4.).items_center().show(|f| {
-                    f.text(&b.schedule)
-                        .size(text::UI)
-                        .weight(560.)
-                        .color(p.text)
-                        .show();
-                    if state.active_kind() == Some(ActiveBackendKind::LocalDaemon)
-                        && f.action("Manage")
-                            .id(&format!("manage-{}", b.schedule))
-                            .subtle()
-                            .height(metric::ROW)
-                            .disabled(state.server_plugins_loading)
-                            .show()
-                            .clicked
-                    {
-                        actions.push(workflows::workflow_view(b.schedule.clone()));
-                    }
-                    for a in b.available() {
-                        let trigger = a.operation == Operation::Trigger;
-                        if trigger
-                            && b.runtime
-                                .as_ref()
-                                .is_some_and(|r| r.signal_pending == Some(true))
-                        {
-                            continue;
-                        }
-                        let label = if trigger {
-                            format!("New run · {}", a.title)
-                        } else {
-                            a.title.clone()
-                        };
-                        if f.action(&label)
-                            .id(&format!("extension-{}-{}", b.schedule, a.id))
-                            .subtle()
-                            .style(Style::new().with_fg(p.accent))
-                            .height(metric::ROW)
-                            .disabled(state.server_plugins_loading)
-                            .show()
-                            .clicked
-                        {
-                            actions.push(UserAction::InvokeExtension(
-                                b.invocation(a, trigger.then(|| uuid::Uuid::new_v4().to_string())),
-                            ));
-                        }
-                    }
-                });
-                if let Some(runtime) = &b.runtime {
-                    let attention = runtime
-                        .readiness
-                        .as_ref()
-                        .is_some_and(|r| r.needs_attention());
-                    f.text(&runtime.summary())
-                        .size(text::SMALL)
-                        .color(if attention { p.warning } else { p.muted })
-                        .wrap(true)
-                        .show();
-                    for line in runtime.details() {
-                        f.text(&line)
-                            .size(text::SMALL)
-                            .color(p.muted)
-                            .wrap(true)
-                            .show();
-                    }
-                }
-            }
-        });
-    }
-    if !found && !state.server_plugins_loading {
-        if !query.is_empty() {
-            detail(f, "No workflows match this search.");
-        } else if state.active_kind() == Some(ActiveBackendKind::Remote) {
-            detail(f, "The server has no shared workflow actions.");
-        } else {
-            detail(
-                f,
-                "Install a workflow package on the Server tab to get started.",
-            );
-        }
-    }
 }
 
 #[cfg(test)]
@@ -947,43 +701,7 @@ mod tests {
     use optics_app::ui::Ui;
 
     #[test]
-    fn workflow_card_shows_execution_limits_before_setup() {
-        let mut ui = Ui::headless().unwrap();
-        let mut state = AppState {
-            connection: ConnectionState::Ready {
-                kind: ActiveBackendKind::LocalDaemon,
-                endpoint: "test".into(),
-            },
-            ..AppState::default()
-        };
-        reducer::apply_action(&mut state, UserAction::OpenPluginTab(PluginTab::Workflows));
-        state.revisions.push(serde_json::from_value(serde_json::json!({
-            "digest":"revision",
-            "manifest":{
-                "schema_version":1, "id":"audit", "name":"Audit", "version":"1.0.0",
-                "preset":true, "orchestration":{"abi":4, "agents":["explore"], "state_version":1},
-                "actions":[{"id":"run","title":"Run","operation":"trigger"}]
-            }
-        })).unwrap());
-        let input = Input::new((760., 520.), 1. / 60.);
-        ui.frame(&input, |f| {
-            state.icons.ensure(f);
-            modal(&mut state, f, &input, &mut vec![]);
-        });
-        let nodes = ui.snapshot().unwrap().accessibility_nodes();
-        let labels: Vec<_> = nodes
-            .iter()
-            .filter_map(|node| node.name.as_deref())
-            .collect();
-        assert!(labels.contains(&"Set up workflow"), "{labels:?}");
-        let text = labels.join("\n");
-        assert!(text.contains("JSON up to 16 KiB"), "{text}");
-        assert!(text.contains("Background runs return no choice"));
-        assert!(ui.stats().overflow.is_empty(), "{:?}", ui.stats().overflow);
-    }
-
-    #[test]
-    fn socket_workflow_history_and_websocket_actions_stay_separate() {
+    fn websocket_server_tab_links_to_the_workflows_page() {
         use crate::ui::tests::click_named;
         let mut ui = Ui::headless().unwrap();
         let mut state = AppState {
@@ -994,20 +712,17 @@ mod tests {
             ..AppState::default()
         };
         reducer::apply_action(&mut state, UserAction::OpenPluginTab(PluginTab::Server));
+        let actions = click_named(&mut ui, &mut state, "View workflows");
+        assert_eq!(actions, [UserAction::Discover(DiscoverAction::Workflows)]);
+        for action in actions {
+            reducer::apply_action(&mut state, action);
+        }
         assert_eq!(
-            click_named(&mut ui, &mut state, "View workflows"),
-            [UserAction::OpenPluginTab(PluginTab::Workflows)]
+            state.discover.step,
+            crate::state::discover::DiscoverStep::Workflows
         );
-        state.connection = ConnectionState::Ready {
-            kind: ActiveBackendKind::LocalDaemon,
-            endpoint: "test".into(),
-        };
-        reducer::apply_action(&mut state, UserAction::OpenPluginTab(PluginTab::Workflows));
-        state.workflow_id.set(" atlas-review ");
-        assert_eq!(
-            click_named(&mut ui, &mut state, "View history"),
-            [workflows::workflow_view("atlas-review".into())]
-        );
+        assert!(!state.show_plugins_drawer);
+        assert!(!state.modal_open());
     }
 
     #[test]
@@ -1024,7 +739,7 @@ mod tests {
                 kind,
                 endpoint: "test".into(),
             };
-            for tab in [PluginTab::Desktop, PluginTab::Server, PluginTab::Workflows] {
+            for tab in [PluginTab::Desktop, PluginTab::Server] {
                 reducer::apply_action(&mut state, UserAction::OpenPluginTab(tab));
                 let actions = ui.frame(&input, |f| {
                     f.set_text_scale(1.5);
@@ -1049,18 +764,9 @@ mod tests {
                     has("Install folder…"),
                     tab == PluginTab::Server && kind == ActiveBackendKind::LocalDaemon
                 );
-                assert_eq!(
-                    has("View history"),
-                    tab == PluginTab::Workflows && kind == ActiveBackendKind::LocalDaemon
-                );
-                assert_eq!(
-                    has("Refresh"),
-                    match tab {
-                        PluginTab::Desktop => false,
-                        PluginTab::Server => kind == ActiveBackendKind::LocalDaemon,
-                        PluginTab::Workflows => kind != ActiveBackendKind::Local,
-                    }
-                );
+                assert!(!has("Workflows"));
+                assert!(!has("View history"));
+                assert_eq!(has("Refresh"), has("Install folder…"));
                 assert_eq!(ui.stats().duplicate_count, 0);
                 assert!(
                     ui.stats().overflow.is_empty(),

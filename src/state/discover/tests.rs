@@ -13,11 +13,11 @@ fn private_profile_only_restores_its_own_tabs_and_agent() {
     for mode in [StartupMode::Local, StartupMode::LocalDaemon] {
         let state = AppState::with_config(&mode, None, saved.clone());
         assert!(state.tabs.open.is_empty());
-        assert!(state.selected_role.is_none());
+        assert!(state.choices.selected.role().is_none());
     }
     let state = AppState::with_config(&StartupMode::Managed, None, saved);
     assert_eq!(state.tabs.active_entry().unwrap().thread_id, "private");
-    assert_eq!(state.selected_role.as_deref(), Some("developer"));
+    assert_eq!(state.choices.selected.role(), Some("developer"));
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn installing_updating_or_approving_a_provider_waits_for_explicit_connect() {
     use DiscoverAction as A;
     for static_key in [true, false] {
         let catalog: Catalog = serde_json::from_value(serde_json::json!({
-            "schema":2, "version":2, "expires":0, "target":"test", "entries":[{
+            "schema":3, "version":2, "expires":0, "target":"test", "entries":[{
                 "id":"example", "kind":"provider", "name":"Example", "description":"Demo",
                 "version":"1.0.0", "publisher":"Example", "endpoint":"https://example.org",
                 "static_key":static_key, "permissions":[], "dependencies":[], "digest":"new", "files":[]
@@ -87,7 +87,7 @@ fn installing_updating_or_approving_a_provider_waits_for_explicit_connect() {
             assert_eq!(state.discover.plan[0].change(), Ok(change));
             let commands = apply(&mut state, A::ConfirmReview);
             assert!(
-                matches!(&commands[..], [BackendCmd::Discover(req)] if matches!(req.op, Operation::Install(_)))
+                matches!(&commands[..], [BackendCmd::Discover(req)] if matches!(req.op, Operation::Install(_,_)))
             );
             let id = state.discover.pending.unwrap();
             let commands = receive(
@@ -257,25 +257,25 @@ fn local_switch_and_cancel_never_transfer_a_key_across_provider_forms() {
 
 #[test]
 fn workflow_install_has_one_revision_no_tool_approvals_and_opens_setup() {
-    use crate::state::{ConnectionState, PluginTab};
+    use crate::state::{ConnectionState, UiEvent, reducer::apply_event};
     use serde_json::json;
-    for (kind, tab) in [
-        ("extension", PluginTab::Server),
-        ("workflow", PluginTab::Workflows),
-    ] {
+    {
         let mut state = AppState {
             connection: ConnectionState::Ready {
                 kind: ActiveBackendKind::LocalDaemon,
                 endpoint: "private".into(),
             },
-            selected_role: Some("developer".into()),
+            choices: crate::state::conversation::Choices {
+                selected: crate::state::conversation::Target::Agent("developer".into()),
+                ..Default::default()
+            },
             ..AppState::default()
         };
         let catalog: Catalog = serde_json::from_value(json!({
-            "schema":2, "version":2, "expires":0, "target":"test", "entries":[{
-                "id":"sample", "kind":kind, "name":"Sample", "description":"Sample", "version":"1",
+            "schema":3, "version":2, "expires":0, "target":"test", "entries":[{
+                "id":"sample", "kind":"workflow", "name":"Sample", "description":"Sample", "version":"1",
                 "publisher":"Demo", "endpoint":"", "static_key":false, "permissions":[],
-                "dependencies":if kind == "extension" { vec!["web"] } else { vec![] },
+                "dependencies":[],
                 "required_agents":["explore"], "digest":"reviewed", "files":[]
             }]
         }))
@@ -307,7 +307,7 @@ fn workflow_install_has_one_revision_no_tool_approvals_and_opens_setup() {
             &mut state,
             Reply {
                 id,
-                result: Ok(Outcome::Browse(catalog, vec![old.clone()])),
+                result: Ok(Outcome::Browse(catalog.clone(), vec![old.clone()])),
             },
         );
         assert_eq!(state.discover.items[0].filter, DiscoverFilter::Workflows);
@@ -316,9 +316,6 @@ fn workflow_install_has_one_revision_no_tool_approvals_and_opens_setup() {
         assert_eq!(review.len(), 1);
         let requirements = review[0].permissions.join(" ");
         assert!(requirements.contains("explore"));
-        if kind == "extension" {
-            assert!(requirements.contains("web") && requirements.contains("Extensions → Tools"));
-        }
         let cmds = apply(&mut state, DiscoverAction::ConfirmReview);
         assert_eq!(
             state.discover.progress,
@@ -331,7 +328,7 @@ fn workflow_install_has_one_revision_no_tool_approvals_and_opens_setup() {
             panic!()
         };
         assert!(
-            matches!(&req.op, Operation::Install(p) if p.len() == 1 && p[0].change() == Ok(Change::Install))
+            matches!(&req.op, Operation::Install(p,_) if p.len() == 1 && p[0].change() == Ok(Change::Install))
         );
         let cmds = receive(
             &mut state,
@@ -344,13 +341,96 @@ fn workflow_install_has_one_revision_no_tool_approvals_and_opens_setup() {
             },
         );
         assert_eq!(cmds, [BackendCmd::RefreshPlugins]);
-        assert!(state.discover.items[0].installed);
-        assert_eq!(state.discover.step, DiscoverStep::Browse);
         assert_eq!(state.discover.filter, DiscoverFilter::Workflows);
         assert!(state.discover.progress.is_none());
-        assert_eq!(state.selected_role.as_deref(), Some("developer"));
-        assert!(state.show_plugins_drawer);
-        assert_eq!(state.plugin_tab, tab);
+        assert_eq!(state.choices.selected.role(), Some("developer"));
+        {
+            assert_eq!(state.discover.page(), Some(DiscoverPage::Workflows));
+            assert!(!state.show_plugins_drawer && !state.modal_open());
+            assert_eq!(state.discover.workflow_query.as_str(), "sample");
+            apply_event(&mut state, UiEvent::PluginInventoryLoaded(vec![]));
+            apply(&mut state, DiscoverAction::Resume);
+            let id = state.discover.pending.unwrap();
+            let installed = Installed::trusted(&catalog.entries[0]);
+            receive(
+                &mut state,
+                Reply {
+                    id,
+                    result: Ok(Outcome::Browse(catalog, vec![installed])),
+                },
+            );
+            assert_eq!(state.discover.items[0].cta, "Configure");
+            let commands = apply(&mut state, DiscoverAction::Review("sample".into()));
+            assert_eq!(commands, [BackendCmd::RefreshPlugins]);
+            assert_eq!(state.discover.page(), Some(DiscoverPage::Workflows));
+            assert_eq!(state.discover.workflow_query.as_str(), "sample");
+            assert!(!state.modal_open());
+        }
+    }
+}
+
+#[test]
+fn workflow_navigation_retires_reads_and_keeps_the_thread_and_catalog_search() {
+    use crate::state::{
+        ConnectionState, ShellCommand,
+        reducer::{apply_action, palette_commands},
+    };
+    use DiscoverAction as A;
+    for kind in [
+        ActiveBackendKind::Local,
+        ActiveBackendKind::LocalDaemon,
+        ActiveBackendKind::Remote,
+    ] {
+        let mut state = AppState {
+            connection: ConnectionState::Ready {
+                kind,
+                endpoint: "test".into(),
+            },
+            ..AppState::default()
+        };
+        let open = || UserAction::RunCommand(ShellCommand::OpenWorkflows);
+        let supported = kind != ActiveBackendKind::Local;
+        assert_eq!(
+            palette_commands(&state).contains(&ShellCommand::OpenWorkflows),
+            supported
+        );
+        if !supported {
+            assert!(apply_action(&mut state, open()).is_empty());
+            assert!(!state.discover.active());
+            continue;
+        }
+        state.session.thread_id = Some("active".into());
+        state.tabs.focus("active", Some("My thread"));
+        state.composer_buf.set("Unsent follow-up");
+        apply(&mut state, A::Resume);
+        let id = state.discover.pending.unwrap();
+        state.discover.query.set("provider");
+        assert!(apply_action(&mut state, open()).is_empty());
+        receive(
+            &mut state,
+            Reply {
+                id,
+                result: Err("obsolete".into()),
+            },
+        );
+        assert!(state.discover.error.is_none() && !state.discover.busy);
+        assert_eq!(state.discover.page(), Some(DiscoverPage::Workflows));
+        state.discover.workflow_query.set("review");
+        apply_action(&mut state, UserAction::CloseTopOverlay);
+        assert!(state.discover.workflow_query.as_str().is_empty());
+        assert_eq!(state.discover.query.as_str(), "provider");
+        assert!(state.discover.active() && state.discover.focus_search);
+        apply_action(&mut state, UserAction::CloseTopOverlay);
+        assert!(!state.discover.active() && state.focus_draft);
+        apply_action(&mut state, open());
+        apply_action(&mut state, UserAction::RunCommand(ShellCommand::CloseTab));
+        assert!(!state.discover.active());
+        assert_eq!(state.tabs.active_entry().unwrap().thread_id, "active");
+        assert_eq!(state.composer_buf.as_str(), "Unsent follow-up");
+        apply_action(&mut state, open());
+        apply_action(&mut state, UserAction::SelectThread("active".into()));
+        assert!(!state.discover.active());
+        assert_eq!(state.composer_buf.as_str(), "Unsent follow-up");
     }
 }
 
@@ -512,7 +592,7 @@ fn listing_artwork_follows_the_accepted_catalog_across_refreshes() {
     };
     let browse = |state: &mut AppState, digest: &str| {
         let mut catalog: Catalog = serde_json::from_value(serde_json::json!({
-            "schema":2, "version":2, "expires":0, "target":"test", "entries":[]
+            "schema":3, "version":2, "expires":0, "target":"test", "entries":[]
         }))
         .unwrap();
         catalog.index_digest = digest.into();

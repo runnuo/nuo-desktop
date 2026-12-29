@@ -34,11 +34,14 @@ if (( online_only )); then
     required=1
 fi
 
-repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 # shellcheck source=scripts/dev/uninstall.sh
 source "$repo/scripts/dev/uninstall.sh"
 prefix="${PREFIX:-$HOME/.local}"
-server_repo="$repo/../nuo-server"
+server_repo="${repo%/*}/nuo-server"
+if [[ ${repo##*/} == nuo-desktop-local ]]; then
+    server_repo+=-local
+fi
 target="${CARGO_TARGET_DIR:-target}"
 server_target=$target
 [[ $target == /* ]] || target="$repo/$target"
@@ -113,8 +116,8 @@ stage_desktop_bundle() {
     version="$("${isolated[@]}" "$work/nuo-desktop" --version)" || return 1
     build="$("${isolated[@]}" "$host" --version)" || return 1
     if [[ $version != "nuo-desktop "* || "$build " != "nuo-server ${version#nuo-desktop } "* ||
-        $("${isolated[@]}" "$host" --print-protocol-version) != 52 ]]; then
-        echo "Expected matching Desktop and plugin runtime versions with Wire 52." >&2
+        $("${isolated[@]}" "$host" --print-protocol-version) != 54 ]]; then
+        echo "Expected matching Desktop and plugin runtime versions with Wire 54." >&2
         return 1
     fi
     if (( ! online_only )); then

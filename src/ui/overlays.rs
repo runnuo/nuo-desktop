@@ -1,11 +1,12 @@
 //! Overlay surfaces: docked security checkpoints, modal dialogs (settings,
 //! model picker, connections, plugins), and the command palette.
 
+mod capabilities;
 mod connection;
 mod discover;
 mod local_provider;
-mod mcp;
 mod plugins;
+mod targets;
 use optics_app::ui::patterns::{DialogSize, Palette as CommandPalette, PaletteCommand};
 use optics_app::ui::{
     Align, Band, Color, FontFamily, Frame, Input, Insets, LayoutOpts, PlaceMode, PlaceOpts, Rect,
@@ -17,7 +18,6 @@ use crate::state::reducer;
 use crate::state::session_view::{ModelOption, transcript_markdown};
 use crate::state::settings::{AccentChoice, SettingsTab, ThemeMode};
 use crate::state::{AppState, ConnectionState, ShellCommand, UserAction};
-use crate::ui::hints::Hint;
 use crate::ui::icons::IconSet;
 use crate::ui::layout::{metric, text};
 use crate::ui::theme::{self, Palette};
@@ -79,7 +79,7 @@ fn permission_details(f: &mut Frame<'_>, request: &nuo_protocol::PermissionReque
     }
     if !(arguments.trim().is_empty() || tessera.is_some() && arguments.trim() == "{}") {
         f.column()
-            .cross(Align::Stretch)
+            .items_stretch()
             .padding(8.0)
             .bg(p.code_bg)
             .corner_radii(metric::RADIUS)
@@ -112,17 +112,18 @@ fn permission_details(f: &mut Frame<'_>, request: &nuo_protocol::PermissionReque
 
 /// Docked security checkpoints (permission / ask-user / stdin) above the composer.
 pub fn checkpoints(
-    width: f32,
+    metrics: &super::layout::LayoutMetrics,
     state: &mut AppState,
     f: &mut Frame<'_>,
     actions: &mut Vec<UserAction>,
 ) {
     let p = theme::palette(f);
+    let width = metrics.dock_w;
     if let Some(perm) = &state.session.pending_permission {
         f.push_id("permission_overlay");
         f.push_id(&perm.request.id);
         f.column()
-            .cross(Align::Stretch)
+            .items_stretch()
             .gap(8.0)
             .padding(12.0)
             .bg(p.composer_fill)
@@ -207,11 +208,8 @@ pub fn checkpoints(
                             .icon(state.icons.stop)
                             .subtle()
                             .height(metric::ROW)
+                            .tooltip("Stop the agent. Tessera may still hold the window.")
                             .show()
-                            .hint(
-                                &state.hints,
-                                "Stop the agent. Tessera may still hold the window.",
-                            )
                             .clicked
                     {
                         actions.push(UserAction::InterruptRound);
@@ -235,10 +233,11 @@ pub fn checkpoints(
         f.pop_id();
     }
 
-    if let Some(pending) = state.session.pending_question.clone() {
+    if let Some(pending) = &state.session.pending_question {
         f.push_id("ask_user_overlay");
+        f.push_id(&pending.request.id);
         f.column()
-            .cross(Align::Stretch)
+            .items_stretch()
             .gap(8.0)
             .padding(12.0)
             .bg(p.composer_fill)
@@ -260,53 +259,18 @@ pub fn checkpoints(
                             .show();
                     }
                 });
-                for (q_idx, q) in pending.request.questions.iter().enumerate() {
-                    f.push_id_int(q_idx as i64);
-                    if let Some(header) = &q.header {
-                        f.text(header)
-                            .size(text::MICRO)
-                            .weight(530.0)
-                            .color(p.muted)
-                            .show();
-                    }
-                    f.text(&q.question)
-                        .size(text::H3)
-                        .weight(600.0)
-                        .color(p.text)
-                        .max_width(width - 48.0)
-                        .wrap(true)
-                        .show();
-                    if q.multi_select {
-                        f.text("Select one or more")
-                            .size(text::MICRO)
-                            .color(p.faint)
-                            .show();
-                    }
-                    let chosen = pending.selected.get(q_idx);
-                    f.column().cross(Align::Stretch).gap(4.0).show(|f| {
-                        for (opt_idx, opt) in q.options.iter().enumerate() {
-                            f.push_id_int(opt_idx as i64);
-                            let selected = chosen.is_some_and(|list| list.contains(&opt.label));
-                            if option_row(
-                                width,
-                                f,
-                                &p,
-                                "question_option",
-                                &opt.label,
-                                opt.description.as_deref().unwrap_or(""),
-                                selected,
-                            ) {
-                                actions.push(UserAction::ToggleQuestionOption {
-                                    question_idx: q_idx,
-                                    option_label: opt.label.clone(),
-                                    multi_select: q.multi_select,
-                                });
-                            }
-                            f.pop_id();
-                        }
+                // Cap only the scrolling body so short requests keep their intrinsic height.
+                let body_height = (metrics.window_h - super::layout::TITLEBAR_H) * 0.45;
+                f.column()
+                    .items_stretch()
+                    .max_height(body_height.max(48.))
+                    .show(|f| {
+                        f.scroll_area("question_body").show(|f| {
+                            f.column().items_stretch().gap(8.).show(|f| {
+                                question_list(f, pending, width, &p, actions);
+                            });
+                        });
                     });
-                    f.pop_id();
-                }
                 f.row().items_center().gap(6.0).show(|f| {
                     if f.action("Submit")
                         .id("question_submit")
@@ -320,12 +284,13 @@ pub fn checkpoints(
                 });
             });
         f.pop_id();
+        f.pop_id();
     }
 
     if let Some(stdin_req) = state.session.pending_stdin.clone() {
         f.push_id("stdin_overlay");
         f.column()
-            .cross(Align::Stretch)
+            .items_stretch()
             .gap(8.0)
             .padding(12.0)
             .bg(p.composer_fill)
@@ -391,11 +356,67 @@ pub fn checkpoints(
     }
 }
 
+fn question_list(
+    f: &mut Frame<'_>,
+    pending: &crate::state::session_view::PendingQuestion,
+    width: f32,
+    p: &Palette,
+    actions: &mut Vec<UserAction>,
+) {
+    for (q_idx, q) in pending.request.questions.iter().enumerate() {
+        f.push_id_int(q_idx as i64);
+        if let Some(header) = &q.header {
+            f.text(header)
+                .max_width(width - 48.)
+                .wrap(true)
+                .size(text::MICRO)
+                .weight(530.0)
+                .color(p.muted)
+                .show();
+        }
+        f.text(&q.question)
+            .size(text::H3)
+            .weight(600.0)
+            .color(p.text)
+            .max_width(width - 48.0)
+            .wrap(true)
+            .show();
+        if q.multi_select {
+            f.text("Select one or more")
+                .size(text::MICRO)
+                .color(p.faint)
+                .show();
+        }
+        let chosen = pending.selected.get(q_idx);
+        f.column().items_stretch().gap(4.0).show(|f| {
+            for (opt_idx, opt) in q.options.iter().enumerate() {
+                f.push_id_int(opt_idx as i64);
+                let selected = chosen.is_some_and(|list| list.contains(&opt.label));
+                if option_row(
+                    width,
+                    f,
+                    p,
+                    &opt.label,
+                    opt.description.as_deref().unwrap_or(""),
+                    selected,
+                ) {
+                    actions.push(UserAction::ToggleQuestionOption {
+                        question_idx: q_idx,
+                        option_label: opt.label.clone(),
+                        multi_select: q.multi_select,
+                    });
+                }
+                f.pop_id();
+            }
+        });
+        f.pop_id();
+    }
+}
+
 fn option_row(
     width: f32,
     f: &mut Frame<'_>,
     p: &Palette,
-    id: &str,
     label: &str,
     description: &str,
     selected: bool,
@@ -407,8 +428,8 @@ fn option_row(
     };
     let (resp, ()) = f
         .row()
-        .id_label(id, &a11y)
-        .cross(Align::Start)
+        .id_label("question_option", &a11y)
+        .items_start()
         .gap(8.0)
         .padding_xy(10.0, 7.0)
         .corner_radii(metric::RADIUS)
@@ -427,25 +448,23 @@ fn option_row(
                 .size(if selected { 7.0 } else { text::SMALL })
                 .color(if selected { p.accent } else { p.faint })
                 .show();
-            f.column()
-                .cross(Align::Stretch)
-                .gap(2.0)
-                .flex(1.0)
-                .show(|f| {
-                    f.text(label)
-                        .size(text::UI)
-                        .weight(530.0)
-                        .color(p.text)
+            f.column().items_stretch().gap(2.0).flex(1.0).show(|f| {
+                f.text(label)
+                    .max_width(width - 80.)
+                    .wrap(true)
+                    .size(text::UI)
+                    .weight(530.0)
+                    .color(p.text)
+                    .show();
+                if !description.is_empty() {
+                    f.text(description)
+                        .size(text::SMALL)
+                        .color(p.muted)
+                        .max_width(width - 80.0)
+                        .wrap(true)
                         .show();
-                    if !description.is_empty() {
-                        f.text(description)
-                            .size(text::SMALL)
-                            .color(p.muted)
-                            .max_width(width - 80.0)
-                            .wrap(true)
-                            .show();
-                    }
-                });
+                }
+            });
         });
     resp.clicked
 }
@@ -456,6 +475,7 @@ pub fn modals(
     f: &mut Frame<'_>,
     input: &Input,
     actions: &mut Vec<UserAction>,
+    recipient_anchor: Option<Rect>,
 ) {
     if let Some(id) = &state.pending_delete {
         let title = state
@@ -470,6 +490,9 @@ pub fn modals(
         discover::show(state, f, input, actions);
         return;
     }
+    if state.target_picker.is_some() {
+        return targets::show(state, f, input, actions, recipient_anchor);
+    }
     super::computer_use::detail(state, f, input, actions);
     if state.show_model_picker {
         if state.is_local() {
@@ -478,8 +501,8 @@ pub fn modals(
             model_picker_modal(state, f, input, actions);
         }
     }
-    if state.session.mcp_panel.is_some() {
-        mcp::modal(state, f, input, actions);
+    if state.session.capabilities.is_some() {
+        capabilities::modal(state, f, input, actions);
     }
     if state.settings_open {
         settings_modal(state, f, input, actions);
@@ -519,62 +542,58 @@ fn delete_confirmation(
         "delete_confirmation",
         DialogSize::new(368., 0.),
         |f, width| {
-            f.column()
-                .padding(4.)
-                .gap(20.)
-                .cross(Align::Stretch)
-                .show(|f| {
-                    f.column().gap(8.).cross(Align::Stretch).show(|f| {
-                        f.text("Delete thread?")
-                            .size(text::H2)
-                            .weight(620.)
-                            .color(p.text)
-                            .show();
-                        f.rich_text(&[
-                            TextSpan::new(&format!("“{name}”"))
-                                .weight(550.)
-                                .color(p.text),
-                            TextSpan::new(
-                                " will be permanently deleted, including all messages and drafts.",
-                            ),
-                        ])
-                        .size(text::UI)
-                        .color(p.muted)
-                        .max_width((width - 8.).max(1.))
-                        .wrap(true)
+            f.column().padding(4.).gap(20.).items_stretch().show(|f| {
+                f.column().gap(8.).items_stretch().show(|f| {
+                    f.text("Delete thread?")
+                        .size(text::H2)
+                        .weight(620.)
+                        .color(p.text)
                         .show();
-                    });
-                    f.row().align(Align::End).gap(8.).show(|f| {
-                        let button = Style::new().with_padding(14.).with_border_width(0.);
-                        let cancel = f
-                            .action("Cancel")
-                            .id("cancel")
-                            .style(button.with_bg(p.layer2).with_bg_hover(p.layer3))
-                            .show();
-                        let delete = f
-                            .action("Delete")
-                            .id("confirm")
-                            .primary()
-                            .style(button.with_accent(p.danger))
-                            .show();
-                        if cancel.clicked {
-                            actions.push(UserAction::CloseTopOverlay);
-                        } else if delete.clicked {
-                            actions.push(UserAction::ConfirmDelete);
-                        }
-                        // Start on the safe action and keep keyboard focus inside the dialog.
-                        if !cancel.focused && !delete.focused {
-                            f.focus("cancel");
-                        }
-                        if input.pressed_keys().any(|event| event.key == key::TAB) {
-                            let back = input.mods() & mods::SHIFT != 0;
-                            if (back && cancel.focused) || (!back && delete.focused) {
-                                f.consume_key(key::TAB);
-                                f.focus(if back { "confirm" } else { "cancel" });
-                            }
-                        }
-                    });
+                    f.rich_text(&[
+                        TextSpan::new(&format!("“{name}”"))
+                            .weight(550.)
+                            .color(p.text),
+                        TextSpan::new(
+                            " will be permanently deleted, including all messages and drafts.",
+                        ),
+                    ])
+                    .size(text::UI)
+                    .color(p.muted)
+                    .max_width((width - 8.).max(1.))
+                    .wrap(true)
+                    .show();
                 });
+                f.row().align(Align::End).gap(8.).show(|f| {
+                    let button = Style::new().with_padding(14.).with_border_width(0.);
+                    let cancel = f
+                        .action("Cancel")
+                        .id("cancel")
+                        .style(button.with_bg(p.layer2).with_bg_hover(p.layer3))
+                        .show();
+                    let delete = f
+                        .action("Delete")
+                        .id("confirm")
+                        .primary()
+                        .style(button.with_accent(p.danger))
+                        .show();
+                    if cancel.clicked {
+                        actions.push(UserAction::CloseTopOverlay);
+                    } else if delete.clicked {
+                        actions.push(UserAction::ConfirmDelete);
+                    }
+                    // Start on the safe action and keep keyboard focus inside the dialog.
+                    if !cancel.focused && !delete.focused {
+                        f.focus("cancel");
+                    }
+                    if input.pressed_keys().any(|event| event.key == key::TAB) {
+                        let back = input.mods() & mods::SHIFT != 0;
+                        if (back && cancel.focused) || (!back && delete.focused) {
+                            f.consume_key(key::TAB);
+                            f.focus(if back { "confirm" } else { "cancel" });
+                        }
+                    }
+                });
+            });
         },
     );
 }
@@ -603,8 +622,8 @@ pub(super) fn dialog<R>(
                 .icon_action("close", state.icons.close)
                 .subtle()
                 .size(30., 30.)
+                .tooltip("Close")
                 .show()
-                .hint(&state.hints, "Close")
                 .clicked;
         });
         (close, body(f, state))
@@ -698,7 +717,9 @@ fn palette(state: &mut AppState, f: &mut Frame<'_>, input: &Input, actions: &mut
                 ShellCommand::OpenModelPicker => icons.model,
                 ShellCommand::OpenConnection => icons.client,
                 ShellCommand::OpenProviderConnections => icons.plug,
+                ShellCommand::OpenWorkflows => icons.branch,
                 ShellCommand::OpenExtensions => icons.extensions,
+                ShellCommand::OpenSkills => icons.book,
                 ShellCommand::OpenPlugins | ShellCommand::OpenMcp => icons.plug,
                 ShellCommand::ToggleFind => icons.search,
                 ShellCommand::CopyTranscript => icons.copy,
@@ -779,14 +800,13 @@ fn model_picker_modal(
                             .show();
                     });
                 if state.active_kind() == Some(crate::state::ActiveBackendKind::LocalDaemon)
-                    && super::connections::icon_button(
+                    && super::pages::icon_button(
                         f,
                         "Manage provider connections",
                         icons.plug,
                         &p,
                         false,
                     )
-                    .hint(&state.hints, "Manage provider connections")
                     .clicked
                 {
                     actions.push(UserAction::Discover(
@@ -796,8 +816,8 @@ fn model_picker_modal(
                 if f.icon_action("model_refresh", icons.refresh)
                     .subtle()
                     .size(30.0, metric::ROW)
+                    .tooltip("Refresh models")
                     .show()
-                    .hint(&state.hints, "Refresh models")
                     .clicked
                 {
                     actions.push(UserAction::RefreshProviderModels);
@@ -816,7 +836,7 @@ fn model_picker_modal(
                 .cloned()
                 .collect();
             f.scroll_area("model_list_scroll").flex(1.0).show(|f| {
-                f.column().cross(Align::Stretch).gap(2.0).show(|f| {
+                f.column().items_stretch().gap(2.0).show(|f| {
                     if filtered.is_empty() {
                         let message = if !models.is_empty() {
                             "No matching models. Try a different search."
@@ -868,56 +888,49 @@ fn model_picker_modal(
                                     .with_bg_pressed(p.pressed),
                             )
                             .show(|f| {
-                                f.column()
-                                    .cross(Align::Stretch)
-                                    .gap(1.0)
-                                    .flex(1.0)
-                                    .show(|f| {
-                                        let label = if opt.display_name != opt.model {
-                                            format!("{}  {}", opt.display_name, opt.model)
-                                        } else {
-                                            opt.model.clone()
-                                        };
-                                        f.text(&label)
-                                            .size(text::UI)
-                                            .weight(if active { 530.0 } else { 440.0 })
-                                            .color(p.text)
+                                f.column().items_stretch().gap(1.0).flex(1.0).show(|f| {
+                                    let label = if opt.display_name != opt.model {
+                                        format!("{}  {}", opt.display_name, opt.model)
+                                    } else {
+                                        opt.model.clone()
+                                    };
+                                    f.text(&label)
+                                        .size(text::UI)
+                                        .weight(if active { 530.0 } else { 440.0 })
+                                        .color(p.text)
+                                        .ellipsis()
+                                        .show();
+                                    let mut meta = Vec::new();
+                                    if let Some(effort) = &opt.effort {
+                                        meta.push(format!("effort {effort}"));
+                                    }
+                                    if let Some(thinking) = opt.thinking {
+                                        meta.push(
+                                            if thinking { "thinking" } else { "no thinking" }
+                                                .to_string(),
+                                        );
+                                    }
+                                    if !opt.key_ready {
+                                        meta.push("no key".to_string());
+                                    }
+                                    if !meta.is_empty() {
+                                        f.text(&meta.join(" · "))
+                                            .size(text::MICRO)
+                                            .color(p.faint)
                                             .ellipsis()
                                             .show();
-                                        let mut meta = Vec::new();
-                                        if let Some(effort) = &opt.effort {
-                                            meta.push(format!("effort {effort}"));
-                                        }
-                                        if let Some(thinking) = opt.thinking {
-                                            meta.push(
-                                                if thinking { "thinking" } else { "no thinking" }
-                                                    .to_string(),
-                                            );
-                                        }
-                                        if !opt.key_ready {
-                                            meta.push("no key".to_string());
-                                        }
-                                        if !meta.is_empty() {
-                                            f.text(&meta.join(" · "))
-                                                .size(text::MICRO)
-                                                .color(p.faint)
-                                                .ellipsis()
-                                                .show();
-                                        }
-                                    });
+                                    }
+                                });
                                 f.icon_action("model_favorite", icons.star)
                                     .active(opt.favorite)
                                     .subtle()
                                     .size(24.0, 24.0)
+                                    .tooltip(if opt.favorite {
+                                        "Remove favorite"
+                                    } else {
+                                        "Favorite"
+                                    })
                                     .show()
-                                    .hint(
-                                        &state.hints,
-                                        if opt.favorite {
-                                            "Remove favorite"
-                                        } else {
-                                            "Favorite"
-                                        },
-                                    )
                                     .clicked
                             });
                         if fav_clicked {
@@ -958,11 +971,11 @@ fn settings_modal(
         state,
         |f, state| {
             let p = theme::palette(f);
-            f.row().flex(1.0).cross(Align::Stretch).gap(14.0).show(|f| {
+            f.row().flex(1.0).items_stretch().gap(14.0).show(|f| {
                 // Left navigation
                 f.column()
                     .width(156.0)
-                    .cross(Align::Stretch)
+                    .items_stretch()
                     .gap(4.0)
                     .padding(Insets::trbl(0.0, 10.0, 0.0, 0.0))
                     .show(|f| {
@@ -996,7 +1009,7 @@ fn settings_modal(
                 // Right content
                 f.scroll_area("settings_scroll").flex(1.0).show(|f| {
                     f.column()
-                        .cross(Align::Stretch)
+                        .items_stretch()
                         .gap(12.0)
                         .padding(Insets::trbl(0.0, 2.0, 4.0, 0.0))
                         .show(|f| {
@@ -1061,7 +1074,7 @@ fn settings_appearance(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<Us
     }
 
     let p = theme::palette(f);
-    f.column().cross(Align::Stretch).gap(4.0).show(|f| {
+    f.column().items_stretch().gap(4.0).show(|f| {
         f.text("Accent color")
             .size(text::UI)
             .weight(530.0)
@@ -1174,14 +1187,14 @@ fn settings_general(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<U
     let icons = state.icons;
     let remote = state.active_kind() == Some(crate::state::ActiveBackendKind::Remote);
     let workspace = state.default_workspace().display().to_string();
-    f.column().cross(Align::Stretch).gap(6.0).show(|f| {
+    f.column().items_stretch().gap(6.0).show(|f| {
         f.text("Default workspace")
             .size(text::UI)
             .weight(530.0)
             .color(p.text)
             .show();
         f.column()
-            .cross(Align::Stretch)
+            .items_stretch()
             .padding(8.0)
             .bg(p.field_fill)
             .corner_radii(metric::RADIUS)
@@ -1233,7 +1246,7 @@ fn settings_general(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<U
         });
     });
 
-    f.column().cross(Align::Stretch).gap(6.0).show(|f| {
+    f.column().items_stretch().gap(6.0).show(|f| {
         f.text("Storage")
             .size(text::UI)
             .weight(530.0)
@@ -1249,7 +1262,7 @@ fn settings_general(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<U
                 crate::platform::paths::threads_dir().display().to_string(),
             ),
         ] {
-            f.row().cross(Align::Start).gap(10.0).show(|f| {
+            f.row().items_start().gap(10.0).show(|f| {
                 f.text(key)
                     .size(text::SMALL)
                     .color(p.faint)
@@ -1265,7 +1278,7 @@ fn settings_general(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<U
             });
         }
         if let Some(sandbox) = &state.sandbox_dir {
-            f.row().cross(Align::Start).gap(10.0).show(|f| {
+            f.row().items_start().gap(10.0).show(|f| {
                 f.text("Sandbox")
                     .size(text::SMALL)
                     .color(p.faint)
@@ -1283,23 +1296,28 @@ fn settings_general(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<U
     });
 
     let role_label = if state.is_local() {
-        "Nuo · Chat"
+        "Nuo".to_string()
     } else {
-        state.selected_role.as_deref().unwrap_or("Server default")
+        state.target_label()
     };
     f.row().items_center().gap(10.0).show(|f| {
         f.column().flex(1.0).show(|f| {
-            f.text("Default agent")
+            f.text("Conversation target")
                 .size(text::UI)
                 .weight(530.0)
                 .color(p.text)
                 .show();
-            f.text("Agent assigned when a new thread starts.")
+            f.text("Selected on the new thread page.")
                 .size(text::SMALL)
                 .color(p.muted)
                 .show();
         });
-        f.text(role_label).size(text::SMALL).color(p.muted).show();
+        f.text(&role_label)
+            .size(text::SMALL)
+            .color(p.muted)
+            .flex(1.)
+            .ellipsis()
+            .show();
     });
 }
 
@@ -1403,7 +1421,7 @@ fn settings_providers(
         for (idx, row) in picker.rows.iter().enumerate() {
             f.push_id_int(idx as i64);
             f.column()
-                .cross(Align::Stretch)
+                .items_stretch()
                 .gap(3.0)
                 .padding(10.0)
                 .bg(p.field_fill)
@@ -1470,8 +1488,8 @@ fn settings_providers(
                     .active(model.favorite)
                     .subtle()
                     .size(24.0, 24.0)
+                    .tooltip(if model.favorite { "Unstar" } else { "Star" })
                     .show()
-                    .hint(&state.hints, if model.favorite { "Unstar" } else { "Star" })
                     .clicked
                 {
                     actions.push(UserAction::ToggleFavorite(model.model.clone()));
@@ -1491,7 +1509,7 @@ fn settings_shortcuts(f: &mut Frame<'_>) {
         ("Ctrl+Alt+B", "Toggle inspector"),
         ("Ctrl+,", "Settings"),
         ("Ctrl+M", "Switch model"),
-        ("Ctrl+Shift+X", "Extension marketplace"),
+        ("Ctrl+Shift+X", "Marketplace"),
         ("Ctrl+F", "Find in thread"),
         ("Ctrl+W", "Close current thread"),
         ("Ctrl+Shift+T", "Reopen closed thread"),
@@ -1628,7 +1646,7 @@ mod tests {
             ..AppState::default()
         };
         let mut ui = Ui::headless().unwrap();
-        assert!(click_named(&mut ui, &mut state, "Extensions").is_empty());
+        assert!(click_named(&mut ui, &mut state, "Marketplace").is_empty());
         assert_eq!(
             click_named(&mut ui, &mut state, "Cancel"),
             [UserAction::CloseTopOverlay],

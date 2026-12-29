@@ -62,7 +62,7 @@ fn home_focuses_search_and_enter_only_reviews_a_unique_enabled_match() {
     let mut state = catalog();
     state.discover.step = DiscoverStep::Closed;
     state.home_draft.set("Unsent draft");
-    navigate(&mut ui, &mut state, "Browse extensions", Action::Resume);
+    navigate(&mut ui, &mut state, "Browse packages", Action::Resume);
     state.discover.busy = false;
     let mut show = |input: &Input| frame(&mut ui, &mut state, input);
     let input = || Input::new((1118., 740.), 1. / 60.);
@@ -103,7 +103,7 @@ fn installed_excludes_scenarios_and_empty_search_can_reset_both_filters() {
     navigate(
         &mut ui,
         &mut state,
-        "Show all extensions",
+        "Show all packages",
         Action::Open(Filter::All),
     );
     assert!(state.discover.query.as_str().is_empty());

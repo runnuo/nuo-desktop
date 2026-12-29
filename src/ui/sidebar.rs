@@ -11,9 +11,9 @@ use optics_app::ui::{
     patterns::{MenuItem, PopupMenu},
 };
 
+use crate::state::discover::{DiscoverAction, DiscoverPage};
 use crate::state::session_view::ThreadItem;
-use crate::state::{ActiveBackendKind, AppState, PluginTab, ThreadFolder, UserAction};
-use crate::ui::hints::{Hint, Hints};
+use crate::state::{AppState, ThreadFolder, UserAction};
 use crate::ui::layout::{metric, text};
 use crate::ui::theme::{self, Palette};
 
@@ -34,25 +34,25 @@ pub fn build(
 ) {
     let p = theme::palette(f);
 
-    let kind = state.active_kind();
+    let page = state.discover.page();
     let shortcuts = width >= 222.0 && state.text_scale <= 1.15;
     let icons = state.icons;
     f.push_id("sidebar");
     f.column()
         .width(width)
-        .cross(Align::Stretch)
+        .items_stretch()
         .gap(2.0)
         .padding_xy(10.0, 8.0)
         .bg(p.bg_deep)
         .show(|f| {
             if nav_row(
                 f,
-                &p,
                 "sidebar_new_thread",
                 icons.compose,
                 "New thread",
                 false,
                 shortcuts.then_some("Ctrl N"),
+                "New thread",
             )
             .clicked
             {
@@ -60,69 +60,47 @@ pub fn build(
             }
             if nav_row(
                 f,
-                &p,
-                "sidebar_search",
-                icons.command,
-                "Commands",
-                false,
-                shortcuts.then_some("Ctrl K"),
-            )
-            .clicked
-            {
-                actions.push(UserAction::OpenPalette);
-            }
-            if nav_row(
-                f,
-                &p,
                 "sidebar_extensions",
                 icons.extensions,
-                "Extensions",
-                state.discover.active() && !state.discover.connections_page(),
+                DiscoverPage::Marketplace.label(),
+                page == Some(DiscoverPage::Marketplace),
                 if !state.desktop_plugins.diagnostics.is_empty() {
                     Some("!")
                 } else {
                     (shortcuts && width >= 232.).then_some("Ctrl Shift X")
                 },
+                "Marketplace (Ctrl+Shift+X)",
             )
-            .hint(&state.hints, "Extension marketplace (Ctrl+Shift+X)")
             .clicked
             {
-                actions.push(UserAction::Discover(
-                    crate::state::discover::DiscoverAction::Resume,
-                ));
+                actions.push(UserAction::Discover(DiscoverAction::Resume));
             }
             if nav_row(
                 f,
-                &p,
                 "sidebar_connections",
                 icons.plug,
-                "Connections",
-                state.discover.connections_page(),
+                DiscoverPage::Connections.label(),
+                page == Some(DiscoverPage::Connections),
                 None,
+                "Manage provider connections",
             )
-            .hint(&state.hints, "Manage provider connections")
             .clicked
             {
-                actions.push(UserAction::Discover(
-                    crate::state::discover::DiscoverAction::Connections,
-                ));
+                actions.push(UserAction::Discover(DiscoverAction::Connections));
             }
-            if matches!(
-                kind,
-                Some(ActiveBackendKind::LocalDaemon | ActiveBackendKind::Remote)
-            ) && nav_row(
-                f,
-                &p,
-                "sidebar_workflows",
-                icons.branch,
-                "Workflows",
-                false,
-                None,
-            )
-            .hint(&state.hints, "Schedules and shared actions")
-            .clicked
+            if state.supports_workflows()
+                && nav_row(
+                    f,
+                    "sidebar_workflows",
+                    icons.branch,
+                    DiscoverPage::Workflows.label(),
+                    page == Some(DiscoverPage::Workflows),
+                    None,
+                    "Schedules and shared actions",
+                )
+                .clicked
             {
-                actions.push(UserAction::OpenPluginTab(PluginTab::Workflows));
+                actions.push(UserAction::Discover(DiscoverAction::Workflows));
             }
             f.spacer(14.);
             history(state, f, actions, input, &p, shortcuts);
@@ -130,68 +108,36 @@ pub fn build(
             f.spacer(8.);
             if nav_row(
                 f,
-                &p,
-                "sidebar_shortcuts",
-                icons.keyboard,
-                "Shortcuts",
+                "sidebar_settings",
+                icons.settings,
+                "Settings",
                 false,
                 None,
+                "Settings (Ctrl+,)",
             )
             .clicked
             {
-                actions.push(UserAction::SelectSettingsTab(
-                    crate::state::settings::SettingsTab::Shortcuts,
-                ));
+                actions.push(UserAction::OpenSettings);
             }
-            f.row().items_center().gap(2.0).show(|f| {
-                f.column().flex(1.0).cross(Align::Stretch).show(|f| {
-                    if nav_row(
-                        f,
-                        &p,
-                        "sidebar_settings",
-                        icons.settings,
-                        "Settings",
-                        false,
-                        None,
-                    )
-                    .clicked
-                    {
-                        actions.push(UserAction::OpenSettings);
-                    }
-                });
-                if f.icon_action("sidebar_theme", icons.theme)
-                    .subtle()
-                    .size(32.0, 32.0)
-                    .show()
-                    .hint(
-                        &state.hints,
-                        &format!(
-                            "Theme · {} · Click to cycle",
-                            state.theme_mode.short_label()
-                        ),
-                    )
-                    .clicked
-                {
-                    actions.push(UserAction::CycleTheme);
-                }
-            });
         });
     f.pop_id();
 }
 
 fn nav_row(
     f: &mut Frame<'_>,
-    p: &Palette,
     id: &str,
     icon: IconId,
     label: &str,
     selected: bool,
     hint: Option<&str>,
+    tooltip: &str,
 ) -> Response {
+    let p = theme::palette(f);
     let primary = id == "sidebar_new_thread";
     let (resp, ()) = f
         .row()
         .id_label(id, label)
+        .tooltip(tooltip)
         .height(if primary { 38. } else { 34. })
         .padding_xy(10.0, 0.0)
         .gap(10.0)
@@ -230,7 +176,6 @@ fn nav_row(
 }
 
 fn row_button(
-    hints: &Hints,
     f: &mut Frame<'_>,
     p: &Palette,
     id: &str,
@@ -240,6 +185,7 @@ fn row_button(
 ) -> Response {
     f.row()
         .id_label(id, label)
+        .tooltip(label)
         .disabled(disabled)
         .width(24.)
         .height(24.)
@@ -257,7 +203,6 @@ fn row_button(
             f.pop_style();
         })
         .0
-        .hint(hints, label)
 }
 
 fn history(
@@ -272,7 +217,7 @@ fn history(
     let modal = state.modal_open() || f.has_open_overlay();
     let mut list = ThreadList {
         icons: state.icons,
-        hints: &state.hints,
+
         active: state
             .session
             .thread_id
@@ -337,7 +282,7 @@ fn history(
     }
 
     f.scroll_area("threads_scroll").flex(1.).show(|f| {
-        f.column().cross(Align::Stretch).gap(1.).show(|f| {
+        f.column().items_stretch().gap(1.).show(|f| {
             if !pinned.is_empty() {
                 f.row()
                     .height(30.)
@@ -416,8 +361,8 @@ fn history(
                         if !query.is_empty()
                             && f.icon_action("clear_filter", list.icons.close)
                                 .size(24., 24.)
+                                .tooltip("Clear filter")
                                 .show()
-                                .hint(list.hints, "Clear filter")
                                 .clicked
                         {
                             state.thread_filter_buf.set("");
@@ -434,7 +379,7 @@ fn history(
 struct ThreadList<'a> {
     icons: crate::ui::icons::IconSet,
     p: &'a Palette,
-    hints: &'a Hints,
+
     active: Option<&'a str>,
     folders: &'a [ThreadFolder],
     sidebar: &'a mut SidebarState,
@@ -478,6 +423,7 @@ impl ThreadList<'_> {
         let (resp, menu_button) = f
             .row()
             .id_label("thread_row", label)
+            .tooltip(label)
             .height(33.)
             .padding_xy(10., 0.)
             .gap(8.)
@@ -517,7 +463,6 @@ impl ThreadList<'_> {
                     .show();
                 if show_actions {
                     Some(row_button(
-                        self.hints,
                         f,
                         p,
                         "thread_options",
@@ -540,7 +485,7 @@ impl ThreadList<'_> {
                     None
                 }
             });
-        resp.hint(self.hints, label);
+
         if dragging {
             if !pinned {
                 self.drop_on(resp, folder);

@@ -46,8 +46,9 @@ The panel has no independent pause or revoke channel.
 Run from the linked Linux Desktop checkout with the Runnuo sibling layout,
 a built shared Optics tree, matching local Cargo locks, Vulkan, D-Bus,
 Python 3.11+ and Pillow. The test expects the external peer fixture in
-`../../tessera-local/tests/e2e/mcp_scopes.rs`. Cargo builds the required
-debug binaries and test executables incrementally.
+`../../../tessera-desktop/workspace/tessera-local/tests/e2e/mcp_scopes.rs`. Pass
+`--tessera /path/to/tessera-local` to select another checkout. Cargo builds
+the required debug binaries and test executables incrementally.
 
 ```sh
 python3 -B scripts/check_tessera.py
@@ -119,7 +120,7 @@ From Desktop, start a preview session in terminal A. Keep the inner desktop
 open while editing the model instructions, client or bridge.
 
 ```sh
-cd ../../tessera-local
+cd ../../../tessera-desktop/workspace/tessera-local
 TESSERA_PREVIEW=echo ./scripts/run-nested-session.sh --profile dev --instance nuo
 ```
 
@@ -128,7 +129,7 @@ socket matches terminal A. Launch a disposable application inside the nested
 desktop and identify its window. Do not select a window from the host list.
 
 ```sh
-cd ../../tessera-local
+cd ../../../tessera-desktop/workspace/tessera-local
 bin=$(./scripts/run-nested-session.sh --profile dev --instance nuo --print-bin-dir)
 ipc=$(./scripts/run-nested-session.sh --profile dev --instance nuo --print-ipc)
 printf '%s\n' "$bin" "$ipc"

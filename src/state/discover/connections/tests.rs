@@ -10,7 +10,7 @@ const LEGACY: &str = "desktop-commandcode-goat";
 
 fn provider(static_key: bool) -> Outcome {
     let catalog: Catalog = serde_json::from_value(serde_json::json!({
-        "schema":2, "version":3, "expires":0, "target":"test", "entries":[{
+        "schema":3, "version":3, "expires":0, "target":"test", "entries":[{
             "id":"commandcode-goat", "kind":"provider", "name":"Example", "description":"Demo",
             "version":"1.0.0", "publisher":"Example", "endpoint":"https://example.org",
             "static_key":static_key, "permissions":[], "dependencies":[], "digest":"new", "files":[]

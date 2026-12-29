@@ -65,6 +65,7 @@ pub struct DesktopConfig {
     pub active_thread: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_role: Option<String>,
+    pub conversations: std::collections::BTreeMap<String, crate::state::conversation::Choices>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
 }
@@ -87,6 +88,7 @@ impl Default for DesktopConfig {
             open_tabs: Vec::new(),
             active_thread: None,
             default_role: None,
+            conversations: Default::default(),
             workspace_path: None,
         }
     }

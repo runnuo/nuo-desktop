@@ -22,15 +22,15 @@ Run `python3 -B scripts/check_tessera.py` for the isolated Linux counter.
 The [Tessera guide](tessera.md) covers prerequisites, collecting screenshots,
 the optional paid model trial and an interactive nested session.
 
-## Extensions
+## Marketplace
 
 Start Desktop in a disposable profile with `cargo run --locked -- --standalone --sandbox-dir "$(mktemp -d)"`. Use the [catalog guide](catalog.md) to prepare an offline bundle or test a real installation. These navigation checks need no provider key.
 
-1. Type an unsent draft on Home. Choose **Browse extensions** beside the workspace picker. Verify that the catalog opens in the main workspace and the sidebar stays usable.
+1. Type an unsent draft on Home. Choose **Browse packages** beside the workspace picker. Verify that the catalog opens in the main workspace and the sidebar stays usable.
 2. Choose **Providers**, press Ctrl+F and search for `commandcode-goat`. Press Enter to open the single result. Press Esc to return to the filtered list without approving anything.
-3. Use the back arrow and check the unsent draft. Reopen **Extensions** from the sidebar and verify the category and query. Press Esc to clear the query and again to return to Home.
-4. Hide the sidebar with Ctrl+B. Open Extensions from the title bar, return to Home and reopen with Ctrl+Shift+X. Choose **Manage** and verify that Esc closes the plugin manager and reveals the catalog.
-5. From an existing thread with an unsent message, open Extensions and press Ctrl+W. Verify that the same thread and draft remain active.
+3. Use the back arrow and check the unsent draft. Reopen **Marketplace** from the sidebar and verify the category and query. Press Esc to clear the query and again to return to Home.
+4. Hide the sidebar with Ctrl+B. Open Marketplace from the title bar, return to Home and reopen with Ctrl+Shift+X. Choose **Manage** and verify that Esc closes the plugin manager and reveals the catalog.
+5. From an existing thread with an unsent message, open Marketplace and press Ctrl+W. Verify that the same thread and draft remain active.
 
 When checking a WebSocket connection, verify that catalog browsing works and installation is unavailable. For a local installation, finish the current turn and use the matching private host or a Client connection over native IPC.
 
@@ -44,12 +44,36 @@ cargo test --locked --bin nuo-desktop -- backend::discover::tests::private_nativ
 
 Verify that correcting one key, adding a second connection and renaming it preserve the first default. The test selects a model on the second connection, deletes the first and verifies the route with a streamed response after a restart. To check the native entry point without credentials, install a provider and open **Connections**. Choose the provider, type a name and press Esc. Reopen the form and confirm it contains no saved key or account.
 
-## Server plugin actions
+## Skills and MCP
+
+Build the matching Wire 54 server and run from Desktop.
+
+```sh
+python3 -B ../nuo-server-local/scripts/check_wire.py --capabilities --peer python3 -B scripts/check_wire.py
+```
+
+The fixture creates a synthetic user skill and an untrusted MCP command in a disposable instance. The
+native client reads the private preview, toggles the skill, and verifies
+both eligibility and completion. Enabling or reconnecting the MCP server still requires trust. The WebSocket client verifies preview
+denial. In a live thread, use `/skills` and `/mcp` to check filtering and
+details at 150% text scale. Open the book from a nonempty draft and insert
+a mention. Confirm the original text remains unsent. For a real connector
+see the [Tessera guide](tessera.md).
+
+## Workflows and server plugin actions
+
+With a saved draft, open **Connections** and click **Workflows** before the
+account list finishes loading. Check that the [Workflows page](../screenshots/workflows.png)
+replaces Connections, the sidebar highlights Workflows and no plugin dialog
+opens. Search for a schedule, press Esc to clear the query and press Ctrl+W
+to return to the draft. On an empty local server, **Browse workflows**
+opens the marketplace with its Workflows filter selected. **Configure**
+on an installed workflow should return to the workspace without running it.
 
 After building the server and Review package, run from the Desktop checkout.
 
 ```sh
-python3 ../nuo-server/scripts/check_wire.py --workflow ../nuo-ext-review \
+python3 ../nuo-server-local/scripts/check_wire.py --workflow ../nuo-ext-review \
   --peer python3 scripts/check_wire.py
 ```
 
@@ -77,7 +101,7 @@ The CPU test runs in the unit suite. To exercise both CPU and Vulkan rendering o
 cargo test --locked --bin nuo-desktop ui::preview::commands -- --include-ignored --test-threads=1
 ```
 
-At 1120 × 740 logical pixels and 2× scale, the test opens [Commands](../screenshots/commands.png), searches, presses Escape and reopens with a clean query. It clicks the background over Extensions to check that the click only dismisses the palette. It then selects **Open plugins** by mouse and by pressing Enter.
+At 1120 × 740 logical pixels and 2× scale, the test opens [Commands](../screenshots/commands.png), searches, presses Escape and reopens with a clean query. It clicks the background over Marketplace to check that the click only dismisses the palette. It then selects **Open plugins** by mouse and by pressing Enter.
 
 For a native check, launch `cargo run --locked -- --standalone --sandbox-dir "$(mktemp -d)"` in a Wayland session. Try the sidebar, the composer button and Ctrl+K. If the window exits unexpectedly, save the first-frame dimensions and the Optics error with the last UI frame details.
 
@@ -85,8 +109,8 @@ For a native check, launch `cargo run --locked -- --standalone --sandbox-dir "$(
 
 Run `./scripts/preview.sh` with ImageMagick 7 installed to refresh the native screenshots in `docs/dev/screenshots`. Pass an output directory as the first argument for a separate comparison. The [fixture](../../../src/ui/preview.rs) uses Optics CPU rendering at 2× scale, the local review example and synthetic session data. It needs no compositor, API key or server. Fonts can vary across machines.
 
-Review the run mode selector, Socket and WebSocket setup, the dark workspace with an agent selected, the light first launch, an empty thread, the workspace picker, deletion confirmation, the conversation with recent tools, the 760 × 520 view at 125% text size, the Desktop plugin panel and the vector gallery. With a prepared catalog, also check the Extensions page and provider setup.
+Review the run mode selector, Socket and WebSocket setup, the dark workspace with an agent selected, the light first launch, an empty thread, the workspace picker, deletion confirmation, the conversation with recent tools, the 760 × 520 view at 125% text size, the Desktop plugin panel and the vector gallery. With a prepared catalog, also check the Marketplace page and provider setup.
 
-The [hover preview](../screenshots/hover.png) places the pointer 60% across the Extensions row and waits for the hint. The native capture omits the system cursor.
+The [hover preview](../screenshots/hover.png) places the pointer 60% across the Marketplace row and waits for the hint. The native capture omits the system cursor.
 
 The preview test clicks the thread filter and editor in both themes. It compares pixels along the right edge to catch background or focus changes away from the caret and checks that the workspace menu opens inside the viewport.

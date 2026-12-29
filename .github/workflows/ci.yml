@@ -115,4 +115,4 @@ jobs:
       - run: cargo build --locked --bin nuo-server
         working-directory: runnuo/nuo-server
       - name: Exercise Desktop against a private daemon
-        run: python3 ../nuo-server/scripts/check_wire.py --peer python3 scripts/check_wire.py
+        run: python3 ../nuo-server/scripts/check_wire.py --capabilities --peer python3 scripts/check_wire.py

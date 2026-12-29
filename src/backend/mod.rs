@@ -24,6 +24,7 @@ use wire::{Command, Socket};
 
 use crate::backend::local::LocalOrchestrator;
 use crate::platform::store::DesktopThreadStore;
+use crate::state::capabilities::CapabilityAction;
 use crate::state::{ActiveBackendKind, PluginSummary, StartupMode, ThreadItem, UiEvent};
 
 /// Active Wire connection metadata returned on successful connect.
@@ -443,17 +444,38 @@ impl BackendManager {
         self.send_request(Some(thread_id), AgentRequest::SlashCommand(text))
     }
 
-    /// Inspect the current session or reconnect one configured server. Never
-    /// upgrade a discovered WebSocket fallback to local IPC privileges.
-    pub fn mcp_servers(&self, thread_id: String, reconnect: Option<String>) -> Result<(), String> {
-        if self.active_kind != Some(ActiveBackendKind::LocalDaemon) {
-            return Err("MCP management requires a local Socket connection".into());
+    /// Only an owner socket may change the live session from Desktop.
+    pub fn capability(&self, thread_id: String, action: CapabilityAction) -> Result<(), String> {
+        use CapabilityAction::*;
+        match self.active_kind {
+            Some(ActiveBackendKind::LocalDaemon) => (),
+            Some(ActiveBackendKind::Remote) if action == Refresh => (),
+            _ => return Err("This request requires a local Socket connection".into()),
         }
-        let request = match reconnect {
-            Some(name) => AgentRequest::ReconnectMcpServer { name },
-            None => AgentRequest::QueryThreadContext,
+        let request = match action {
+            Refresh => AgentRequest::QueryThreadContext,
+            ToggleSkill { name, enabled } => AgentRequest::ToggleSkill { name, enabled },
+            ToggleTool { name, enabled } => AgentRequest::ToggleTool { name, enabled },
+            ToggleServer { name, enabled } => AgentRequest::ToggleMcpServer { name, enabled },
+            Reconnect(name) => AgentRequest::ReconnectMcpServer { name },
+            _ => return Err("Invalid capability request".into()),
         };
         self.send_request(Some(thread_id), request)
+    }
+
+    async fn preview_skill(
+        &self,
+        thread_id: String,
+        name: String,
+    ) -> Option<nuo_protocol::SkillPreview> {
+        if self.active_kind != Some(ActiveBackendKind::LocalDaemon) {
+            return None;
+        }
+        let payload = self
+            .send_control(ControlRequest::PreviewSkill { thread_id, name })
+            .await
+            .ok()??;
+        serde_json::from_str(&payload).ok()
     }
 
     /// Ask the server for composer completions for the given text/cursor.

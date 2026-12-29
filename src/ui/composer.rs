@@ -1,16 +1,14 @@
 //! Prompt editor, session controls and completion menus.
 
 use nuo_protocol::unavailable::NO_PROVIDER_ID;
-use nuo_protocol::{ComposerCompletion, PluginAdmission, PluginKind, QueuedMessage};
-use optics_app::ui::patterns::{MenuItem, PopupMenu};
+use nuo_protocol::{ComposerCompletion, QueuedMessage};
 use optics_app::ui::{
     Align, Band, Color, Frame, IconId, Input, Insets, LayoutOpts, PlaceOpts, Rect, Response, Style,
     key, mods,
 };
 use optics_app::window::FileDialog;
 
-use crate::state::{ActiveBackendKind, AppState, PluginSummary, UserAction};
-use crate::ui::hints::Hint;
+use crate::state::{ActiveBackendKind, AppState, UserAction};
 use crate::ui::layout::{LayoutMetrics, metric, text};
 use crate::ui::theme::{self, Palette};
 
@@ -18,7 +16,8 @@ const BUILTIN_SLASH: &[(&str, &str)] = &[
     ("new", "Start a new thread"),
     ("settings", "Open settings"),
     ("model", "Switch the active model"),
-    ("mcp", "View MCP servers or reconnect one by name"),
+    ("skills", "Browse and insert skills"),
+    ("mcp", "Browse MCP servers and tools"),
     ("extensions", "Browse the extension marketplace"),
     ("plugins", "Manage plugins"),
     ("connection", "Choose Standalone, Local plugins or Client"),
@@ -67,7 +66,7 @@ pub fn build(
         f.row().align(Align::Start).show(|f| {
             f.column()
                 .max_width(420.0)
-                .cross(Align::Stretch)
+                .items_stretch()
                 .bg(p.layer1)
                 .corner_radii(metric::RADIUS_LG)
                 .show(|f| {
@@ -96,8 +95,8 @@ pub fn build(
                             if f.icon_action("open_tasks", icons.panel)
                                 .size(26.0, 26.0)
                                 .subtle()
+                                .tooltip("View all tasks")
                                 .show()
-                                .hint(&state.hints, "View all tasks")
                                 .clicked
                             {
                                 actions.push(UserAction::SelectInspectorTab(
@@ -107,7 +106,7 @@ pub fn build(
                         });
                     if expanded {
                         f.column()
-                            .cross(Align::Stretch)
+                            .items_stretch()
                             .gap(2.0)
                             .padding_xy(10.0, 2.0)
                             .show(|f| {
@@ -119,7 +118,7 @@ pub fn build(
                                         nuo_protocol::TodoStatus::Cancelled => ("–", p.faint),
                                         nuo_protocol::TodoStatus::Pending => ("○", p.faint),
                                     };
-                                    f.row().cross(Align::Start).gap(8.0).show(|f| {
+                                    f.row().items_start().gap(8.0).show(|f| {
                                         f.text(glyph).size(text::SMALL).color(color).show();
                                         f.text(&item.content)
                                             .ellipsis()
@@ -164,7 +163,7 @@ pub fn build(
     if !queue_items.is_empty() || queue_paused {
         f.push_id("queue_dock");
         f.column()
-            .cross(Align::Stretch)
+            .items_stretch()
             .padding_xy(8.0, 4.0)
             .bg(p.layer1)
             .corner_radii(metric::RADIUS_LG)
@@ -218,8 +217,8 @@ pub fn build(
                             if f.icon_action("queue_remove", icons.close)
                                 .subtle()
                                 .size(22.0, 22.0)
+                                .tooltip("Remove queued message")
                                 .show()
-                                .hint(&state.hints, "Remove queued message")
                                 .clicked
                             {
                                 actions.push(UserAction::RemoveQueued(item.id.clone()));
@@ -244,6 +243,7 @@ pub fn build(
     let has_suggestions = input.pressed_keys().any(|ev| ev.key == key::TAB)
         && (!state.completions.is_empty() || !slash_suggestions(state, &draft).is_empty());
     let can_submit = state.session.first_prompt.is_none()
+        && state.session.pending_room.is_none()
         && !state.modal_open()
         && !f.has_open_overlay()
         && input.preedit().is_none()
@@ -254,7 +254,7 @@ pub fn build(
         && matches!(input.mods(), 0 | mods::CTRL | mods::SUPER);
     let mut trigger_send = false;
     f.column()
-        .cross(Align::Stretch)
+        .items_stretch()
         .gap(8.0)
         .padding(Insets::trbl(14.0, 10.0, 8.0, 10.0))
         .bg(p.composer_fill)
@@ -272,6 +272,8 @@ pub fn build(
                 });
                 let hint = if state.session.is_streaming {
                     "Queue a follow-up…"
+                } else if state.session.room.is_some() {
+                    "Message the group, or @mention a member…"
                 } else if metrics.dock_w < 400.0 {
                     "Ask Nuo…"
                 } else if !wire_connected(state) {
@@ -337,17 +339,15 @@ fn toolbar(
 ) -> bool {
     let icons = state.icons;
     let streaming = state.session.is_streaming;
-    let has_agents = has_agents(state);
-    let commands = width >= 380.0;
-    // Reserve the end controls and all inter-item gaps before fitting variable labels.
-    let available =
-        width - 110.0 - if commands { 36.0 } else { 0.0 } - if streaming { 40.0 } else { 0.0 };
-    let agent_w = if has_agents {
-        (available * 0.44).clamp(32.0, 174.0)
-    } else {
-        0.0
-    };
 
+    let commands = width >= 380.0;
+    let capabilities = wire_connected(state) && state.session.thread_id.is_some() && width >= 416.;
+    // Reserve the end controls and all inter-item gaps before fitting variable labels.
+    let available = width
+        - 110.0
+        - if capabilities { 36. } else { 0. }
+        - if commands { 36.0 } else { 0.0 }
+        - if streaming { 40.0 } else { 0.0 };
     f.row()
         .height(metric::TOOLBAR)
         .gap(4.0)
@@ -361,8 +361,8 @@ fn toolbar(
                 .subtle()
                 .style(secondary)
                 .size(32.0, 32.0)
+                .tooltip("Insert a file path")
                 .show()
-                .hint(&state.hints, "Insert a file path")
                 .clicked
                 && let Some(path) = super::dialogs::local_path(
                     FileDialog::new().title("Mention File").pick_path(),
@@ -383,11 +383,24 @@ fn toolbar(
                     .subtle()
                     .style(secondary)
                     .size(32.0, 32.0)
+                    .tooltip("Open commands (Ctrl+K)")
                     .show()
-                    .hint(&state.hints, "Open commands (Ctrl+K)")
                     .clicked
             {
                 actions.push(UserAction::OpenPalette);
+            }
+            if capabilities
+                && f.icon_action("composer_capabilities", icons.book)
+                    .subtle()
+                    .style(secondary)
+                    .size(32., 32.)
+                    .tooltip("Browse skills and MCP servers")
+                    .show()
+                    .clicked
+            {
+                actions.push(UserAction::RunCommand(
+                    crate::state::ShellCommand::OpenSkills,
+                ));
             }
             let session = &state.session;
             let model = session
@@ -418,14 +431,11 @@ fn toolbar(
                 icons.model,
                 model_label,
                 &model_tip,
-                available - agent_w,
+                available,
             )
             .clicked
             {
                 actions.push(UserAction::OpenModelPicker);
-            }
-            if has_agents {
-                agent_picker(state, f, actions, agent_w);
             }
             super::flex_spacer(f);
 
@@ -434,19 +444,21 @@ fn toolbar(
                     .style(
                         Style::new()
                             .with_corner_radius(18.0)
-                            .with_font_size(18.0)
-                            .with_fg(p.danger)
-                            .with_bg(p.danger.with_alpha(25)),
+                            .with_font_size(24.0)
+                            .with_accent(p.text)
+                            .with_fg(p.bg_base),
                     )
+                    .primary()
                     .size(36.0, 36.0)
+                    .tooltip("Stop the current turn")
                     .show()
-                    .hint(&state.hints, "Stop the current turn")
                     .clicked
             {
                 actions.push(UserAction::InterruptRound);
             }
 
-            let waiting = state.session.first_prompt.is_some();
+            let waiting =
+                state.session.first_prompt.is_some() || state.session.pending_room.is_some();
             let (id, tip) = if waiting {
                 ("composer_send", "Preparing the thread…")
             } else if needs_local_model(state)
@@ -469,8 +481,8 @@ fn toolbar(
                 .disabled(disabled)
                 .primary()
                 .size(36.0, 36.0)
+                .tooltip(tip)
                 .show()
-                .hint(&state.hints, tip)
                 .clicked
         })
 }
@@ -493,6 +505,7 @@ pub(super) fn picker(
     };
     f.row()
         .id_label(id, label)
+        .tooltip(tooltip)
         .width(width)
         .height(32.0)
         .padding_xy(8.0, 0.0)
@@ -520,84 +533,6 @@ pub(super) fn picker(
             f.pop_style();
         })
         .0
-        .hint(&state.hints, tooltip)
-}
-
-pub(super) fn has_agents(state: &AppState) -> bool {
-    wire_connected(state)
-        && (state.selected_role.is_some()
-            || state
-                .server_plugins
-                .iter()
-                .any(|p| p.kind == PluginKind::Agent))
-}
-
-pub(super) fn agent_picker(
-    state: &AppState,
-    f: &mut Frame<'_>,
-    actions: &mut Vec<UserAction>,
-    width: f32,
-) {
-    const MENU: &str = "agent_menu";
-    let icons = state.icons;
-    let agents = state
-        .server_plugins
-        .iter()
-        .filter(|p| p.kind == PluginKind::Agent);
-    let selected = state.selected_role.as_deref();
-    fn name(agent: &PluginSummary) -> &str {
-        if agent.name.is_empty() {
-            &agent.id
-        } else {
-            &agent.name
-        }
-    }
-    let label = agents
-        .clone()
-        .find(|p| Some(p.id.as_str()) == selected)
-        .map(name)
-        .or(selected)
-        .unwrap_or("Server default");
-    let button = picker(
-        state,
-        f,
-        "composer_role",
-        icons.sparkles,
-        &format!("Next · {label}"),
-        &format!("Agent for new threads · {label}"),
-        width,
-    );
-    if button.clicked {
-        f.place_toggle(MENU);
-    }
-    if !f.place_is_open(MENU) {
-        return;
-    }
-    let mut items = vec![if selected.is_none() {
-        MenuItem::new("Server default").icon(icons.check)
-    } else {
-        MenuItem::new("Server default")
-    }];
-    for agent in agents.clone() {
-        let mut item = MenuItem::new(name(agent)).disabled(!matches!(
-            agent.admission,
-            PluginAdmission::Trusted | PluginAdmission::NotRequired
-        ));
-        if Some(agent.id.as_str()) == selected {
-            item = item.icon(icons.check);
-        }
-        items.push(item);
-    }
-    if let Some(index) = PopupMenu::new(MENU)
-        .width(240.0)
-        .show(f, button.rect, &items)
-    {
-        let next = index
-            .checked_sub(1)
-            .and_then(|i| agents.clone().nth(i))
-            .map(|agent| agent.id.clone());
-        actions.push(UserAction::SelectRole(next));
-    }
 }
 
 fn suggestions(
@@ -664,7 +599,7 @@ fn suggestions(
             f.column()
                 .width(rect.w - 18.0)
                 .gap(0.0)
-                .cross(Align::Stretch)
+                .items_stretch()
                 .show(|f| {
                     let rows = state
                         .completions
@@ -769,7 +704,7 @@ fn slash_suggestions(state: &AppState, draft: &str) -> Vec<(String, String)> {
         }
     }
     for (name, summary) in BUILTIN_SLASH {
-        if *name == "mcp" && state.active_kind() != Some(ActiveBackendKind::LocalDaemon) {
+        if matches!(*name, "skills" | "mcp") && !wire_connected(state) {
             continue;
         }
         if name.starts_with(&prefix) && !out.iter().any(|(n, _)| n == name) {
@@ -795,13 +730,10 @@ mod tests {
         ui.frame(input, |f| {
             state.icons.ensure(f);
             f.set_text_scale(state.text_scale);
-            f.column()
-                .width(metrics.dock_w)
-                .cross(Align::Stretch)
-                .show(|f| {
-                    f.spacer(220.0);
-                    build(state, f, input, &mut actions, &metrics);
-                });
+            f.column().width(metrics.dock_w).items_stretch().show(|f| {
+                f.spacer(220.0);
+                build(state, f, input, &mut actions, &metrics);
+            });
         });
         let snapshot = ui.snapshot().unwrap();
         ui.activate(&snapshot).unwrap();
@@ -873,7 +805,11 @@ mod tests {
         };
         state.text_scale = 1.5;
         state.session.model = "很长的模型名".repeat(20);
-        state.selected_role = Some("long-agent-name".repeat(30));
+        state
+            .choices
+            .select(crate::state::conversation::Target::Agent(
+                "long-agent-name".repeat(30),
+            ));
         state.session.is_streaming = true;
         let mut ui = Ui::headless().unwrap();
         let input = Input::new((440.0, 550.0), 1.0 / 60.0);

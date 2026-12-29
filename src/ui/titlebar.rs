@@ -2,8 +2,7 @@
 
 use optics_app::ui::{Align, Frame, Style};
 
-use crate::state::{AppState, ConnectionState, UserAction};
-use crate::ui::hints::Hint;
+use crate::state::{AppState, ConnectionState, UserAction, discover::DiscoverPage};
 use crate::ui::layout::{TITLEBAR_H, metric};
 use crate::ui::theme;
 
@@ -18,7 +17,7 @@ pub fn build(
     f.push_id("titlebar");
     f.row()
         .height(TITLEBAR_H)
-        .cross(Align::Center)
+        .items_center()
         .gap(4.0)
         .bg(p.bg_base)
         .show(|f| {
@@ -35,6 +34,7 @@ pub fn build(
                         let (home, ()) = f
                             .row()
                             .id_label("home_link", "Home")
+                            .tooltip("Return to workspace home")
                             .items_center()
                             .height(34.)
                             .gap(8.)
@@ -46,7 +46,7 @@ pub fn build(
                                 f.pop_style();
                                 f.text("Nuo").size(17.).weight(680.).color(p.text).show();
                             });
-                        if home.hint(&state.hints, "Return to workspace home").clicked {
+                        if home.clicked {
                             actions.push(UserAction::ShowHome);
                         }
                         super::flex_spacer(f);
@@ -55,34 +55,46 @@ pub fn build(
                     if f.icon_action("title_sidebar", icons.sidebar)
                         .subtle()
                         .size(30.0, 30.0)
+                        .tooltip("Toggle sidebar (Ctrl+B)")
                         .show()
-                        .hint(&state.hints, "Toggle sidebar (Ctrl+B)")
                         .clicked
                     {
                         actions.push(UserAction::ToggleSidebar);
                     }
+                    let (search, ()) = f
+                        .row()
+                        .id_label("title_palette", "Commands")
+                        .tooltip("Search threads and commands (Ctrl+K)")
+                        .width(30.)
+                        .height(30.)
+                        .items_center()
+                        .align(Align::Center)
+                        .corner_radii(metric::RADIUS)
+                        .style(
+                            Style::new()
+                                .with_bg_hover(p.hover)
+                                .with_bg_pressed(p.pressed),
+                        )
+                        .show(|f| {
+                            f.icon(icons.search, 17.);
+                        });
+                    if search.clicked {
+                        actions.push(UserAction::OpenPalette);
+                    }
                     if !expanded {
                         if f.icon_action("title_new", icons.compose)
                             .size(30.0, 30.0)
+                            .tooltip("New thread (Ctrl+N)")
                             .show()
-                            .hint(&state.hints, "New thread (Ctrl+N)")
                             .clicked
                         {
                             actions.push(UserAction::CreateThread);
                         }
-                        if f.icon_action("title_palette", icons.search)
-                            .size(30.0, 30.0)
-                            .show()
-                            .hint(&state.hints, "Search threads and commands (Ctrl+K)")
-                            .clicked
-                        {
-                            actions.push(UserAction::OpenPalette);
-                        }
                         if f.icon_action("title_extensions", icons.extensions)
-                            .active(state.discover.active() && !state.discover.connections_page())
+                            .active(state.discover.page() == Some(DiscoverPage::Marketplace))
                             .size(30., 30.)
+                            .tooltip("Marketplace (Ctrl+Shift+X)")
                             .show()
-                            .hint(&state.hints, "Extension marketplace (Ctrl+Shift+X)")
                             .clicked
                         {
                             actions.push(UserAction::Discover(
@@ -141,8 +153,8 @@ pub fn build(
                 .active(metrics.inspector_w > 0.0)
                 .subtle()
                 .size(30.0, metric::ROW)
+                .tooltip("Toggle inspector (Ctrl+Alt+B)")
                 .show()
-                .hint(&state.hints, "Toggle inspector (Ctrl+Alt+B)")
                 .clicked
             {
                 actions.push(UserAction::ToggleInspector);
@@ -153,8 +165,8 @@ pub fn build(
                     .active(state.settings_open)
                     .subtle()
                     .size(30.0, metric::ROW)
+                    .tooltip("Settings (Ctrl+,)")
                     .show()
-                    .hint(&state.hints, "Settings (Ctrl+,)")
                     .clicked
             {
                 actions.push(UserAction::OpenSettings);

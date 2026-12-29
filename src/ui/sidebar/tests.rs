@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::{ConnectionState, StartupMode, reducer::apply_action};
+use crate::state::{ActiveBackendKind, ConnectionState, StartupMode, reducer::apply_action};
 use crate::ui::{build, tests::click_named};
 use optics_app::ui::{Rect, Ui, key};
 
@@ -220,4 +220,15 @@ fn pinned_threads_appear_once_and_empty_folders_fit_the_compact_sidebar() {
     assert!(click_named(&mut ui, &mut state, "New folder").is_empty());
     assert!(frame(&mut ui, &mut state, &small).is_empty());
     assert!(bounds(&mut ui, "folder_name").is_some());
+}
+
+#[test]
+fn navigation_tooltips_are_accessible_without_hover() {
+    let (mut ui, mut state) = workbench();
+    frame(&mut ui, &mut state, &input());
+    let nodes = ui.snapshot().unwrap().accessibility_nodes();
+    assert!(nodes.iter().any(|node| {
+        node.name.as_deref() == Some("Marketplace")
+            && node.description.as_deref() == Some("Marketplace (Ctrl+Shift+X)")
+    }));
 }

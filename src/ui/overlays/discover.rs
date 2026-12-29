@@ -9,7 +9,6 @@ use crate::state::discover::{
     InstallPhase,
 };
 use crate::state::{AppState, UserAction};
-use crate::ui::hints::Hint;
 use crate::ui::marketplace::badge;
 use crate::ui::{flex_spacer, layout::text, theme};
 use optics_app::ui::{Align, Frame, Input, Style, patterns::DialogSize};
@@ -23,7 +22,7 @@ pub(super) fn show(
     let selected = state.discover.selected.as_ref();
     let oauth = selected.is_some_and(|item| item.oauth);
     let (title, loading) = match state.discover.step {
-        Step::Closed | Step::Browse | Step::Connections => return,
+        Step::Closed | Step::Browse | Step::Connections | Step::Workflows => return,
         Step::ChooseProvider if state.discover.account().is_some() => {
             ("Update credentials", "Checking installed provider…")
         }
@@ -31,11 +30,11 @@ pub(super) fn show(
         Step::PickModel => ("Choose a model", "Loading connections…"),
         Step::Rename => ("Rename connection", "Renaming connection…"),
         Step::Delete => ("Delete connection?", "Deleting connection…"),
-        Step::Review if !state.supports_extension_install() => ("Extension details", "Loading…"),
+        Step::Review if !state.supports_extension_install() => ("Package details", "Loading…"),
         Step::Review if state.discover.can_connect_provider() => {
             ("Add connection", "Checking connections…")
         }
-        Step::Review => ("Review installation", "Preparing extensions…"),
+        Step::Review => ("Review installation", "Preparing packages…"),
         Step::Connect if state.discover.account().is_some() => {
             ("Update credentials", "Saving credentials…")
         }
@@ -99,7 +98,7 @@ pub(super) fn show(
             if d.busy && !d.signing_in {
                 f.column()
                     .align(Align::Center)
-                    .cross(Align::Center)
+                    .items_center()
                     .flex(1.)
                     .gap(12.)
                     .show(|f| {
@@ -146,7 +145,7 @@ pub(super) fn show(
                     .show();
             }
             match d.step {
-                Step::Browse | Step::Connections => {}
+                Step::Browse | Step::Connections | Step::Workflows => {}
                 Step::ChooseProvider => accounts::providers(state, f, actions),
                 Step::PickModel => accounts::picker(state, f, actions),
                 Step::Rename | Step::Delete => accounts::confirm(state, f, actions),
@@ -171,7 +170,7 @@ fn scope(state: &AppState) -> &'static str {
     } else if state.is_local() {
         "Installs on a private local server with separate threads. Your existing threads are preserved."
     } else {
-        "Extensions install on the connected local server."
+        "Packages install on the connected local server."
     }
 }
 
@@ -202,15 +201,12 @@ fn search(
         .icon(state.icons.refresh)
         .subtle()
         .height(34.)
+        .tooltip(if d.step == Step::Models {
+            "Refresh models for all connections"
+        } else {
+            "Reload connections"
+        })
         .show()
-        .hint(
-            &state.hints,
-            if d.step == Step::Models {
-                "Refresh models for all connections"
-            } else {
-                "Reload connections"
-            },
-        )
         .clicked
         {
             actions.push(UserAction::Discover(Action::Refresh));
@@ -245,7 +241,10 @@ fn back(f: &mut Frame<'_>, actions: &mut Vec<UserAction>) {
 }
 
 fn review_label<'a>(selected: Option<&'a DiscoverItem>, packages: &[DiscoverItem]) -> &'a str {
-    if let Some(item) = selected.filter(|s| s.filter == Filter::Workflows) {
+    if selected.is_some_and(|s| s.filter == Filter::Skills) {
+        return "Install skill";
+    }
+    if let Some(item) = selected.filter(|s| s.filter == Filter::Workflows && packages.len() <= 1) {
         return if item.status == "Installed" {
             &item.cta
         } else {
@@ -270,7 +269,7 @@ fn connect(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction
     let private = state.is_local() || state.managed;
     let mut submit = false;
     f.scroll_area("provider_details").flex(1.).show(|f| {
-        f.column().cross(Align::Stretch).gap(12.).show(|f| {
+        f.column().items_stretch().gap(12.).show(|f| {
             let Some(item) = &state.discover.selected else { return; };
             review::provider_header(f, state, item, width - 12.);
             if accounts::name_field(&mut state.discover, f) {
@@ -331,7 +330,7 @@ fn sign_in(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction
     let pending = login.is_some();
     let has_code = login.is_some_and(|prompt| !prompt.code.is_empty());
     f.scroll_area("account_sign_in").flex(1.).show(|f| {
-        f.column().cross(Align::Stretch).gap(10.).show(|f| {
+        f.column().items_stretch().gap(10.).show(|f| {
             f.row().items_center().gap(10.).show(|f| {
                 badge(f, state, &p, &item, 38.);
                 f.text(&item.name).size(text::H2).weight(610.).color(p.text).flex(1.).wrap(true).show();
@@ -432,6 +431,8 @@ mod tests {
             endpoint: "https://provider.example/v1".into(),
             status: "Available".into(),
             cta: "Review".into(),
+            files: vec![],
+            exports: vec![],
             permissions: vec!["Connect to provider.example".into()],
             filter: Filter::Providers,
             enabled: true,
@@ -552,7 +553,7 @@ mod tests {
             endpoint: "remote".into(),
         };
         let nodes = compact(&mut ui, &mut state);
-        assert!(nodes.contains("Extension details") && nodes.contains("local Socket"));
+        assert!(nodes.contains("Package details") && nodes.contains("local Socket"));
         assert!(click_named(&mut ui, &mut state, "Install and approve").is_empty());
         state.discover.step = Step::Browse;
         state.discover.source = "Nuo Hub".into();
@@ -572,7 +573,7 @@ mod tests {
         let item = DiscoverItem {
             filter: Filter::Workflows,
             endpoint: String::new(),
-            permissions: vec!["Activate members separately in Server.".into()],
+            permissions: vec!["Configure in Workflows.".into()],
             ..package("scout")
         };
         state.discover.items = vec![item.clone()];
@@ -587,7 +588,9 @@ mod tests {
         state.discover.review = vec![item];
         let nodes = compact(&mut ui, &mut state);
         assert!(nodes.contains("Nuo Hub"));
-        assert!(nodes.contains("grants no permissions") && !nodes.contains("Install and approve"));
+        assert!(
+            nodes.contains("Workflows stay inactive") && !nodes.contains("Install and approve")
+        );
         assert_eq!(
             click_named(&mut ui, &mut state, "Install only"),
             [UserAction::Discover(Action::ConfirmReview)]
@@ -648,7 +651,7 @@ mod tests {
         state.show_model_picker = false;
         state.show_plugins_drawer = true;
         assert_eq!(
-            click_named(&mut ui, &mut state, "Marketplace"),
+            click_named(&mut ui, &mut state, "Browse marketplace"),
             [UserAction::Discover(Action::Resume)]
         );
         state.show_plugins_drawer = false;

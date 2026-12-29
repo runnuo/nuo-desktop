@@ -44,7 +44,7 @@ fn endpoint_must_be_under_the_reviewed_root() {
 async fn remote_connections_cannot_install_or_request_provider_credentials() {
     let mut manager = BackendManager::new();
     manager.active_kind = Some(ActiveBackendKind::Remote);
-    assert!(manager.install_reviewed(&[], None).await.is_err());
+    assert!(manager.install_reviewed(&[], None, None).await.is_err());
     assert!(manager.picker().await.is_err());
 }
 
@@ -150,7 +150,10 @@ impl Harness {
 #[tokio::test]
 #[ignore = "requires a matching built server and the pinned local catalog"]
 async fn private_goat_onboarding_and_developer_scenario() {
-    let dir = tempfile::tempdir().unwrap();
+    // Keep the profile and its native binaries on the bundle's filesystem.
+    // This scenario must also work when the system temp volume is full.
+    let dir = tempfile::tempdir_in(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))
+        .unwrap();
     let _guard = TestDesktopPathsGuard::install(dir.path());
     let mut h = Harness::new(dir.path()).await;
     h.action(DiscoverAction::Goat).await;
@@ -172,10 +175,13 @@ async fn private_goat_onboarding_and_developer_scenario() {
         .find(|p| p.id == "commandcode-goat")
         .unwrap();
     bad.digest = "0".repeat(64);
-    let op = Operation::Install(vec![Package {
-        entry: bad,
-        before: None,
-    }]);
+    let op = Operation::Install(
+        vec![Package {
+            entry: bad,
+            before: None,
+        }],
+        None,
+    );
     assert!(h.manager.discover_op(op, &h.tx, &h.wake).await.is_err());
     assert!(h.manager.local.is_some() && h.manager.companion.is_none());
     assert!(!matches!(h.rx.try_recv(), Ok(UiEvent::ManagedStarted)));
@@ -217,16 +223,16 @@ async fn private_goat_onboarding_and_developer_scenario() {
     h.action(DiscoverAction::Back).await;
     h.action(DiscoverAction::Review("scenario/developer".into()))
         .await;
-    assert_eq!(h.state.discover.review.len(), 5);
+    assert_eq!(h.state.discover.review.len(), 4);
     h.action(DiscoverAction::ConfirmReview).await;
     let expected: Vec<_> = [InstallPhase::Preparing, InstallPhase::Installing]
         .into_iter()
-        .flat_map(|phase| (0..5).map(move |index| InstallProgress { phase, index }))
+        .flat_map(|phase| (0..4).map(move |index| InstallProgress { phase, index }))
         .collect();
     assert_eq!(h.progress, expected);
     assert!(h.state.discover.progress.is_none());
     let plugins = h.manager.query_plugin_inventory().await.unwrap();
-    for id in ["filesystem", "web", "shell", "code-query", "developer"] {
+    for id in ["filesystem", "web", "shell", "developer"] {
         let p = plugins.entries.iter().find(|p| p.id == id).unwrap();
         assert!(matches!(
             p.admission,
@@ -234,7 +240,7 @@ async fn private_goat_onboarding_and_developer_scenario() {
         ));
     }
     assert_eq!(h.state.home_draft.as_str(), "Check the onboarding flow");
-    assert_eq!(h.state.selected_role.as_deref(), Some("developer"));
+    assert_eq!(h.state.choices.selected.role(), Some("developer"));
     // A new thread must mount the new tools immediately, before any restart.
     let (mut socket, _) = h.manager.companion.as_ref().unwrap().open().await.unwrap();
     socket
@@ -286,14 +292,40 @@ async fn private_goat_onboarding_and_developer_scenario() {
     })
     .await
     .unwrap();
+    // The reviewed package owns the capability set, including memory access.
+    let catalog = catalog::load(false).await.unwrap();
+    let developer = catalog
+        .entries
+        .iter()
+        .find(|p| p.id == "developer")
+        .unwrap();
+    let stage = catalog::stage(developer).await.unwrap();
+    let manifest: nuo_protocol::AgentDefinitionManifest =
+        toml::from_str(&std::fs::read_to_string(stage.path().join("agent.toml")).unwrap()).unwrap();
+    assert_eq!(
+        tools.iter().any(|t| t.enabled && t.name == "recall_memory"),
+        manifest
+            .capabilities
+            .tools
+            .iter()
+            .any(|tool| tool == "recall_memory")
+    );
     for tool in [
         "execute_command",
         "read",
         "write_file",
-        "code_query",
+        "find_files",
+        "search_text",
         "search_web",
     ] {
-        assert!(tools.iter().any(|t| t.enabled && t.name == tool), "{tool}");
+        assert!(
+            tools.iter().any(|t| t.enabled && t.name == tool),
+            "expected enabled {tool}, got {:?}",
+            tools
+                .iter()
+                .map(|t| (&t.name, t.enabled))
+                .collect::<Vec<_>>()
+        );
     }
     h.manager.disconnect().await;
     h.manager
@@ -308,14 +340,18 @@ async fn private_goat_onboarding_and_developer_scenario() {
             .iter()
             .any(|p| p.id == "commandcode-goat")
     );
+    let inventory = h.manager.query_plugin_inventory().await.unwrap();
+    let mut installed: Vec<_> = inventory.entries.iter().map(|p| p.id.as_str()).collect();
+    installed.sort_unstable();
     assert_eq!(
-        h.manager
-            .query_plugin_inventory()
-            .await
-            .unwrap()
-            .entries
-            .len(),
-        6
+        installed,
+        [
+            "commandcode-goat",
+            "developer",
+            "filesystem",
+            "shell",
+            "web"
+        ]
     );
     h.manager.disconnect().await;
 }
@@ -559,11 +595,6 @@ shape = "openai"
         .connect(StartupMode::Managed, Some(tx), h.wake.clone())
         .await
         .unwrap();
-    let default = h
-        .manager
-        .discover_op(Operation::Default, &h.tx, &h.wake)
-        .await
-        .unwrap();
     let Outcome::Connections(stored) = h
         .manager
         .discover_op(Operation::Connections, &h.tx, &h.wake)
@@ -583,11 +614,8 @@ shape = "openai"
     };
     state.workspace_path = dir.path().to_owned();
     state.home_draft.set("Check the onboarding flow");
-    let Outcome::Default(route) = default else {
-        panic!("missing default model")
-    };
-    assert_eq!(route, expected_route);
-    apply_event(&mut state, UiEvent::PluginDefault(route));
+    apply_event(&mut state, UiEvent::PluginConnections(stored));
+    assert_eq!(state.plugin_model, expected_route);
     let Some(BackendCmd::CreateThread {
         project,
         role,
@@ -638,17 +666,16 @@ async fn every_bundled_provider_loads_its_declared_login_method() {
         .into_iter()
         .filter(|e| e.kind == catalog::CatalogKind::Provider)
         .collect();
-    let packages = providers
-        .iter()
-        .map(|entry| Package {
+    for entry in &providers {
+        let pkg = Package {
             entry: entry.clone(),
             before: None,
-        })
-        .collect();
-    h.manager
-        .discover_op(Operation::Install(packages), &h.tx, &h.wake)
-        .await
-        .unwrap();
+        };
+        h.manager
+            .discover_op(Operation::Install(vec![pkg], None), &h.tx, &h.wake)
+            .await
+            .unwrap();
+    }
     let (mut picker, snapshot) = h.manager.picker().await.unwrap();
     for entry in &providers {
         let outcome = Picker::validate_template(entry, &snapshot);
@@ -789,5 +816,60 @@ async fn ending_a_picker_without_a_cancel_request_releases_the_callback_listener
     // EndThread may reach the registry before queued driver requests.
     picker.finish().await;
     assert_callback_released(address).await;
+    h.manager.disconnect().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a pinned schema 3 candidate and the matching private server"]
+async fn portable_skill_and_workflow_bundle_share_the_review_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = TestDesktopPathsGuard::install(dir.path());
+    let mut h = Harness::new(dir.path()).await;
+    h.action(DiscoverAction::Open(DiscoverFilter::Skills)).await;
+    h.action(DiscoverAction::Review("release-review".into()))
+        .await;
+    let plan = h.state.discover.preview.as_ref().unwrap();
+    let skill = plan.items[0].skill.as_ref().unwrap();
+    assert!(skill.instructions.contains("Review a release candidate"));
+    assert!(skill.path.ends_with("skills/release-review"));
+    let path = std::path::PathBuf::from(&skill.path);
+    assert!(!path.exists());
+    h.action(DiscoverAction::ConfirmReview).await;
+    assert!(path.join("SKILL.md").is_file());
+    h.action(DiscoverAction::Filter(DiscoverFilter::Bundles))
+        .await;
+    h.action(DiscoverAction::Review("scout-suite".into())).await;
+    let plan = h.state.discover.preview.as_ref().unwrap();
+    assert_eq!(plan.items.iter().filter(|p| p.id == "web").count(), 1);
+    assert_eq!(plan.items.last().unwrap().id, "scout-suite");
+    h.action(DiscoverAction::ConfirmReview).await;
+    assert!(
+        h.state
+            .discover
+            .items
+            .iter()
+            .any(|item| item.id == "scout-suite" && item.installed)
+    );
+    for id in ["scout-suite", "release-review"] {
+        h.action(DiscoverAction::Review(id.into())).await;
+        h.action(DiscoverAction::RemovePackage).await;
+        assert!(h.state.discover.confirm_removal && path.exists());
+        h.action(DiscoverAction::RemovePackage).await;
+        assert!(
+            h.state
+                .discover
+                .items
+                .iter()
+                .any(|item| item.id == id && !item.installed)
+        );
+    }
+    assert!(!path.exists());
+    assert!(
+        h.state
+            .discover
+            .items
+            .iter()
+            .any(|item| item.id == "web" && item.installed)
+    );
     h.manager.disconnect().await;
 }

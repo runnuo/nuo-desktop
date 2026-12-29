@@ -8,18 +8,22 @@ mod composer;
 mod computer_use;
 mod connections;
 mod dialogs;
-pub(crate) mod hints;
+mod extension;
 mod home;
 pub mod icons;
+mod identity;
 mod inspector;
 pub mod layout;
 pub(crate) mod listing_images;
 pub mod markdown;
 mod marketplace;
 mod overlays;
+mod pages;
 #[cfg(test)]
 mod preview;
 pub(crate) mod sidebar;
+pub(crate) mod stage;
+mod texture_device;
 pub mod theme;
 mod titlebar;
 pub mod view_renderer;
@@ -64,6 +68,7 @@ pub fn build(state: &mut AppState, frame: &mut Frame<'_>, input: &Input) -> Vec<
     state.icons.ensure(frame);
     let captures = state.session.computer.as_ref();
     state.listing_images.sync(state.discover.artwork.as_deref());
+    state.view_stage.poll();
     state.capture_textures.sync(
         captures.map(|c| &c.before.png),
         captures.and_then(|c| c.after.as_ref()).map(|c| &c.png),
@@ -85,16 +90,7 @@ pub fn build(state: &mut AppState, frame: &mut Frame<'_>, input: &Input) -> Vec<
     state.rails_compete = state.sidebar_open
         && state.inspector_open
         && (metrics.sidebar_w == 0.0 || metrics.inspector_w == 0.0);
-    frame
-        .stack()
-        .width(metrics.window_w)
-        .height(metrics.window_h)
-        .cross(Align::Stretch)
-        .show(|f| {
-            workbench(state, f, input, &mut actions, &metrics);
-            let above_panel = state.modal_open() || f.has_open_overlay();
-            state.hints.show(f, input, state.text_scale, above_panel);
-        });
+    workbench(state, frame, input, &mut actions, &metrics);
     actions
 }
 
@@ -106,18 +102,20 @@ fn workbench(
     metrics: &LayoutMetrics,
 ) {
     let root_p = theme::palette(frame);
+    let mut recipient_anchor = None;
 
     frame
         .column()
-        .flex(1.0)
-        .cross(Align::Stretch)
+        .width(metrics.window_w)
+        .height(metrics.window_h)
+        .items_stretch()
         .gap(0.0)
         .bg(root_p.bg_base)
         .show(|f| {
             titlebar::build(state, f, actions, metrics);
 
             f.push_id("workbench");
-            f.row().flex(1.0).cross(Align::Stretch).gap(0.0).show(|f| {
+            f.row().flex(1.0).items_stretch().gap(0.0).show(|f| {
                 if metrics.sidebar_w > 0.0 {
                     sidebar::build(state, f, actions, metrics.sidebar_w, input);
                     let mut width = metrics.sidebar_w;
@@ -137,48 +135,36 @@ fn workbench(
                 let main_p = theme::palette(f);
                 f.column()
                     .flex(1.0)
-                    .cross(Align::Stretch)
+                    .items_stretch()
                     .bg(main_p.bg_base)
                     .show(|f| {
-                        if state.discover.connections_page() {
-                            connections::build(state, f, actions, metrics);
-                            return;
-                        }
-                        if state.discover.active() {
-                            marketplace::build(state, f, actions, metrics);
-                            return;
+                        if let Some(page) = state.discover.page() {
+                            return pages::build(page, state, f, actions, metrics);
                         }
                         f.row()
                             .flex(1.0)
                             .align(Align::Center)
-                            .cross(Align::Stretch)
+                            .items_stretch()
                             .show(|f| {
-                                f.column()
-                                    .width(metrics.dock_w)
-                                    .cross(Align::Stretch)
-                                    .show(|f| {
-                                        if state.session.thread_id.is_none() {
+                                f.column().width(metrics.dock_w).items_stretch().show(|f| {
+                                    if state.session.thread_id.is_none() {
+                                        recipient_anchor =
                                             home::build(state, f, input, actions, metrics);
-                                            return;
-                                        }
-                                        chat::build(state, f, actions, metrics);
-                                        f.column()
-                                            .cross(Align::Stretch)
-                                            .gap(6.0)
-                                            .padding(Insets::trbl(0.0, 0.0, 10.0, 0.0))
-                                            .show(|f| {
-                                                overlays::checkpoints(
-                                                    metrics.dock_w,
-                                                    state,
-                                                    f,
-                                                    actions,
-                                                );
-                                                composer::build(state, f, input, actions, metrics);
-                                            });
-                                        if state.session.transcript_empty() {
-                                            flex_spacer(f);
-                                        }
-                                    });
+                                        return;
+                                    }
+                                    chat::build(state, f, actions, metrics);
+                                    f.column()
+                                        .items_stretch()
+                                        .gap(6.0)
+                                        .padding(Insets::trbl(0.0, 0.0, 10.0, 0.0))
+                                        .show(|f| {
+                                            overlays::checkpoints(metrics, state, f, actions);
+                                            composer::build(state, f, input, actions, metrics);
+                                        });
+                                    if state.session.transcript_empty() {
+                                        flex_spacer(f);
+                                    }
+                                });
                             });
                     });
 
@@ -199,7 +185,7 @@ fn workbench(
             });
             f.pop_id();
 
-            overlays::modals(state, f, input, actions);
+            overlays::modals(state, f, input, actions, recipient_anchor);
             state.toasts.show(f);
         });
 }
@@ -235,6 +221,75 @@ mod tests {
             builtin: true,
             context_window: 200_000,
         }
+    }
+
+    #[test]
+    fn long_question_scrolls_without_moving_submit() {
+        use optics_app::ui::MouseButton;
+        let mut ui = Ui::headless().unwrap();
+        let mut state = AppState::default();
+        state.session.thread_id = Some("thread".into());
+        state.session.pending_question = Some(PendingQuestion::new(
+            "thread".into(),
+            UserQuestionRequest {
+                id: "request".into(),
+                origin: None,
+                questions: (0..4)
+                    .map(|i| UserQuestion {
+                        header: Some(format!("Section {i}")),
+                        question: "Which schedule should be displayed?".into(),
+                        multi_select: false,
+                        options: (0..4)
+                            .map(|j| UserQuestionOption {
+                                label: format!("Option {i}-{j}"),
+                                description: Some("Show the steps in chronological order".into()),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            },
+        ));
+        let mut render = |input: &Input| {
+            let actions = ui.frame(input, |f| build(&mut state, f, input));
+            let snapshot = ui.snapshot().unwrap();
+            ui.activate(&snapshot).unwrap();
+            let nodes = snapshot.accessibility_nodes();
+            let bounds = |name: &str| {
+                nodes
+                    .iter()
+                    .find(|n| n.name.as_deref() == Some(name))
+                    .map(|n| n.bounds)
+            };
+            (
+                bounds("Submit").unwrap(),
+                bounds("Option 3-3 — Show the steps in chronological order"),
+                actions,
+            )
+        };
+        let mut input = Input::new((520., 480.), 1. / 60.);
+        let (submit, _, _) = render(&input);
+        assert!(submit.y > 80. && submit.y + submit.h < 480., "{submit:?}");
+        input
+            .set_cursor(220., submit.y - 50.)
+            .set_scroll_pixels(0., -2000.);
+        render(&input);
+        input.set_scroll_pixels(0., 0.);
+        let (after, last, _) = render(&input);
+        assert_eq!(after.y, submit.y);
+        let last = last.unwrap();
+        assert!(
+            last.y > 48. && last.y + last.h <= submit.y,
+            "{last:?} {submit:?}"
+        );
+        input
+            .set_cursor(last.x + 20., last.y + last.h / 2.)
+            .set_mouse_pressed(MouseButton::Left, true)
+            .set_mouse_released(MouseButton::Left, true);
+        assert!(
+            matches!(render(&input).2.as_slice(), [UserAction::ToggleQuestionOption { question_idx: 3, option_label, .. }] if option_label == "Option 3-3")
+        );
+        input.set_cursor(submit.x + 10., submit.y + 10.);
+        assert_eq!(render(&input).2, [UserAction::SubmitQuestion]);
     }
 
     #[test]
@@ -455,8 +510,7 @@ mod tests {
         });
         state
             .session
-            .commands
-            .push(nuo_protocol::CommandRecord::new("compact", "").with_result(
+            .push_command(nuo_protocol::CommandRecord::new("compact", "").with_result(
                 nuo_protocol::CommandResult::Ack {
                     title: "Compacted".into(),
                     detail: Some(vec!["3 rounds archived".into()]),
@@ -893,6 +947,35 @@ mod tests {
     }
 
     #[test]
+    fn command_palette_stays_in_titlebar_with_or_without_sidebar() {
+        let mut ui = Ui::headless().unwrap();
+        let mut state = AppState::new(&StartupMode::Local, None, vec![]);
+        state.sidebar_width = layout::SIDEBAR_MIN;
+        for expanded in [true, false] {
+            state.sidebar_open = expanded;
+            assert_eq!(
+                click_named(&mut ui, &mut state, "Commands"),
+                [UserAction::OpenPalette]
+            );
+            let nodes = ui.snapshot().unwrap().accessibility_nodes();
+            let mut buttons = nodes
+                .iter()
+                .filter(|n| n.name.as_deref() == Some("Commands"));
+            let rect = buttons.next().unwrap().bounds;
+            assert!(buttons.next().is_none());
+            assert!(rect.y + rect.h <= layout::TITLEBAR_H);
+            if expanded {
+                assert!(rect.x + rect.w <= state.sidebar_width);
+            }
+            assert!(
+                !nodes
+                    .iter()
+                    .any(|n| matches!(n.name.as_deref(), Some("Shortcuts" | "sidebar_theme")))
+            );
+        }
+    }
+
+    #[test]
     fn landing_routes_actions_by_connection_state() {
         let mut ui = Ui::headless().unwrap();
         let mut state = AppState::new(&StartupMode::Local, None, Vec::new());
@@ -1050,24 +1133,50 @@ mod tests {
     }
 
     #[test]
-    fn plugins_and_workflows_open_from_sidebar() {
-        use crate::state::{ActiveBackendKind, ConnectionState, PluginTab};
+    fn workflows_replace_connections_in_the_workspace_without_a_plugin_dialog() {
+        use crate::state::{
+            ActiveBackendKind, ConnectionState,
+            discover::{DiscoverAction, DiscoverPage},
+            reducer,
+        };
         let mut ui = Ui::headless().unwrap();
         let mut state = AppState::new(&StartupMode::LocalDaemon, None, vec![]);
         state.connection = ConnectionState::Ready {
             kind: ActiveBackendKind::LocalDaemon,
             endpoint: "ipc".into(),
         };
-        assert_eq!(
-            click_named(&mut ui, &mut state, "Extensions"),
-            [UserAction::Discover(
-                crate::state::discover::DiscoverAction::Resume
-            )]
+        state.home_draft.set("Unsent draft");
+        let click = |ui: &mut Ui, state: &mut AppState, name, action| {
+            let actions = click_named(ui, state, name);
+            assert_eq!(actions, [UserAction::Discover(action)]);
+            reducer::apply_action(state, actions.into_iter().next().unwrap());
+        };
+        click(
+            &mut ui,
+            &mut state,
+            "Connections",
+            DiscoverAction::Connections,
         );
-        assert_eq!(
-            click_named(&mut ui, &mut state, "Workflows"),
-            [UserAction::OpenPluginTab(PluginTab::Workflows)]
+        assert_eq!(state.discover.page(), Some(DiscoverPage::Connections));
+        click(&mut ui, &mut state, "Workflows", DiscoverAction::Workflows);
+        assert_eq!(state.discover.page(), Some(DiscoverPage::Workflows));
+        assert!(!state.modal_open() && !state.show_plugins_drawer);
+        let input = Input::new((1118., 740.), 1. / 60.);
+        ui.frame(&input, |f| build(&mut state, f, &input));
+        let nodes = ui.snapshot().unwrap().accessibility_nodes();
+        let has = |label| nodes.iter().any(|node| node.name.as_deref() == Some(label));
+        assert!(has("workflow_search") && has("View history"));
+        assert!(!has("Plugins") && !has("Add connection"));
+        click(
+            &mut ui,
+            &mut state,
+            "Back to workspace",
+            DiscoverAction::Close,
         );
+        assert!(!state.discover.active());
+        assert_eq!(state.home_draft.as_str(), "Unsent draft");
+        click(&mut ui, &mut state, "Marketplace", DiscoverAction::Resume);
+        assert_eq!(state.discover.page(), Some(DiscoverPage::Marketplace));
     }
 
     #[test]
@@ -1114,9 +1223,14 @@ mod tests {
             runtime: "data".into(),
             admission: PluginAdmission::Trusted,
         });
-        assert!(click_named(&mut ui, &mut state, "Next · Server default").is_empty());
+        assert!(click_named(&mut ui, &mut state, "Chat with Nuo").is_empty());
         let choice = click_named(&mut ui, &mut state, "Reviewer");
-        assert_eq!(choice, [UserAction::SelectRole(Some("review".into()))]);
+        assert_eq!(
+            choice,
+            [UserAction::SelectTarget(
+                crate::state::conversation::Target::Agent("review".into())
+            )]
+        );
         for action in choice {
             reducer::apply_action(&mut state, action);
         }
@@ -1125,6 +1239,143 @@ mod tests {
         assert!(
             matches!(cmds.as_slice(),[BackendCmd::CreateThread{role:Some(role),..}] if role=="review")
         );
+    }
+
+    #[test]
+    fn group_picker_preserves_draft_and_speaking_order() {
+        use crate::state::{ActiveBackendKind, ConnectionState, reducer};
+        let mut ui = Ui::headless().unwrap();
+        let mut state = AppState::new(&StartupMode::LocalDaemon, None, vec![]);
+        state.connection = ConnectionState::Ready {
+            kind: ActiveBackendKind::LocalDaemon,
+            endpoint: "ipc".into(),
+        };
+        state.server_plugins.push(PluginSummary {
+            version: None,
+            description: Some("Reviews changes".into()),
+            keywords: vec![],
+            kind: PluginKind::Agent,
+            id: "review".into(),
+            name: "Reviewer".into(),
+            runtime: "data".into(),
+            admission: PluginAdmission::Trusted,
+        });
+        state.home_draft.set("Check this design");
+        for label in ["Chat with Nuo", "Create group", "Reviewer", "Developer"] {
+            assert!(click_named(&mut ui, &mut state, label).is_empty());
+        }
+        state.target_picker.as_mut().unwrap().name.set("Team");
+        let actions = click_named(&mut ui, &mut state, "Save and select");
+        assert!(matches!(actions.as_slice(), [UserAction::SaveGroup(_)]));
+        for action in actions {
+            reducer::apply_action(&mut state, action);
+        }
+        assert_eq!(state.target_label(), "Team");
+        assert_eq!(state.choices.groups[0].members[0].id, "review");
+        assert!(state.opening_draft.is_none());
+        assert!(click_named(&mut ui, &mut state, "Chat with Team").is_empty());
+        state.target_picker.as_mut().unwrap().query.set("team");
+        assert_eq!(
+            click_named(&mut ui, &mut state, "Team"),
+            [UserAction::SelectTarget(
+                crate::state::conversation::Target::Group("Team".into())
+            )]
+        );
+        assert_eq!(state.home_draft.as_str(), "Check this design");
+    }
+
+    #[test]
+    fn home_keeps_full_target_and_connection_specific_model_labels() {
+        use crate::state::{
+            ActiveBackendKind, ConnectionState, UiEvent,
+            conversation::Target,
+            discover::{ConnectionInfo, ConnectionList},
+            reducer,
+        };
+        let mut state = AppState::new(&StartupMode::Managed, None, vec![]);
+        state.connection = ConnectionState::Ready {
+            kind: ActiveBackendKind::LocalDaemon,
+            endpoint: "ipc".into(),
+        };
+        let model = demo_model();
+        let route = (model.provider.clone(), model.model.clone());
+        reducer::apply_event(
+            &mut state,
+            UiEvent::PluginConnections(ConnectionList {
+                default_id: model.provider.clone(),
+                rows: vec![ConnectionInfo {
+                    name: model.provider.clone(),
+                    model: model.model.clone(),
+                    ready: true,
+                    ..Default::default()
+                }],
+                options: vec![
+                    model,
+                    ModelOption {
+                        provider: "other".into(),
+                        display_name: "Other label".into(),
+                        ..demo_model()
+                    },
+                ],
+            }),
+        );
+        assert_eq!(state.plugin_model.as_ref(), Some(&route));
+        state.choices.select(Target::Agent("developer".into()));
+        state.server_plugins.push(PluginSummary {
+            kind: PluginKind::Agent,
+            id: "developer".into(),
+            name: "Software Developer".into(),
+            admission: PluginAdmission::Trusted,
+            version: None,
+            runtime: "data".into(),
+            description: Some("Reviews code".into()),
+            keywords: vec![],
+        });
+        let mut ui = Ui::headless().unwrap();
+        for scale in [1., 1.5] {
+            state.text_scale = scale;
+            let input = Input::new((760., 520.), 1. / 60.);
+            ui.frame(&input, |f| build(&mut state, f, &input));
+            assert!(ui.stats().overflow.is_empty(), "{:?}", ui.stats().overflow);
+            let nodes = ui.snapshot().unwrap().accessibility_nodes();
+            for name in [
+                "Software Developer",
+                "Chat with Software Developer",
+                "Claude Sonnet",
+            ] {
+                let bounds = nodes
+                    .iter()
+                    .find(|n| n.name.as_deref() == Some(name))
+                    .unwrap_or_else(|| panic!("missing {name}"))
+                    .bounds;
+                assert!(bounds.x >= 0. && bounds.x + bounds.w <= 760., "{bounds:?}");
+            }
+        }
+        state.server_plugins[0].name = "Long agent name ".repeat(5);
+        state.target_picker = Some(Default::default());
+        let input = Input::new((760., 520.), 1. / 60.);
+        for _ in 0..3 {
+            ui.frame(&input, |f| build(&mut state, f, &input));
+            let snapshot = ui.snapshot().unwrap();
+            ui.activate(&snapshot).unwrap();
+        }
+        let nodes = ui.snapshot().unwrap().accessibility_nodes();
+        for label in [
+            format!("Chat with {}", state.target_label()),
+            "search".into(),
+            "Create group".into(),
+            "Discover agents".into(),
+        ] {
+            let rect = nodes
+                .iter()
+                .find(|n| n.name.as_deref() == Some(&label))
+                .unwrap_or_else(|| panic!("missing {label}"))
+                .bounds;
+            assert!(
+                rect.x >= 0. && rect.x + rect.w <= 760. && rect.y >= 0. && rect.y + rect.h <= 520.,
+                "{label}: {rect:?}"
+            );
+        }
     }
 
     #[test]
@@ -1140,7 +1391,11 @@ mod tests {
         ] {
             state.managed = kind == Some(crate::state::ActiveBackendKind::LocalDaemon);
             if state.managed {
-                state.selected_role = Some("developer".into());
+                state
+                    .choices
+                    .select(crate::state::conversation::Target::Agent(
+                        "developer".into(),
+                    ));
             }
             if let Some(kind) = kind {
                 state.connection = crate::state::ConnectionState::Ready {
@@ -1176,6 +1431,36 @@ mod tests {
     }
 
     #[test]
+    fn nested_list_text_aligns_and_returns_to_the_paragraph_margin() {
+        let mut ui = Ui::headless().unwrap();
+        let input = Input::new((760., 520.), 1. / 60.);
+        ui.frame(&input, |f| {
+            f.set_text_scale(1.5);
+            markdown::render_markdown(
+                f,
+                "1. Parent\n   - First\n   - Second\n\nAfter",
+                320.,
+                1.5,
+                &mut Vec::new(),
+            );
+        });
+        let nodes = ui.snapshot().unwrap().accessibility_nodes();
+        let bounds = |name: &str| {
+            nodes
+                .iter()
+                .find(|n| n.name.as_deref() == Some(name))
+                .unwrap()
+                .bounds
+        };
+        let first = bounds("First");
+        let second = bounds("Second");
+        assert!(first.x > bounds("Parent").x);
+        assert_eq!(first.x, second.x);
+        assert!(bounds("After").x < bounds("Parent").x);
+        assert!(bounds("After").y - second.y > second.y - first.y);
+    }
+
+    #[test]
     fn markdown_wraps_before_flex_clips_the_transcript() {
         let mut ui = Ui::headless().unwrap();
         let input = Input::new((760., 520.), 1. / 60.);
@@ -1184,7 +1469,7 @@ mod tests {
         let mut height = |width| {
             ui.frame(&input, |f| {
                 f.set_text_scale(1.25);
-                markdown::render_markdown(f, paragraph, width, &mut Vec::new());
+                markdown::render_markdown(f, paragraph, width, 1.25, &mut Vec::new());
             });
             ui.snapshot()
                 .unwrap()

@@ -6,3 +6,7 @@
 
 /.cargo/*
 !/.cargo/nuo-local.toml
+
+# Local tests in the vendored library
+/vendor/magimark/target/
+/vendor/magimark/Cargo.lock

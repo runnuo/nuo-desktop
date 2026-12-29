@@ -21,19 +21,18 @@ nuo-authorization = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0
 nuo-context = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
 nuo-tool-execution = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
 nuo-agent = { git = "https://github.com/runnuo/nuo-agent.git", tag = "v0.0.2" }
-nuo-host = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2", features = ["clipboard", "websocket"] }
+nuo-host = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2", features = ["clipboard", "websocket", "marketplace", "image"] }
 nuo-protocol = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2", features = ["wire"] }
 nuo-ui-view = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2" }
 nuo-model-wire = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2" }
 
 # Optics native GPU 2D/UI stack (Linux/Wayland primary target for M0/M1)
-optics-app = { features = ["static"], git = "https://github.com/ming2k/optics", tag = "v0.0.128" }
+optics-app = { features = ["static"], git = "https://github.com/ming2k/optics", tag = "v0.0.136" }
+magimark = { path = "vendor/magimark" }
 
 async-trait = "0.1"
-ring = "0.17"
 url = "2"
 tempfile = "3"
-semver = "1"
 toml = "1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -47,7 +46,7 @@ uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
 
 [build-dependencies]
-optics-build = { git = "https://github.com/ming2k/optics", tag = "v0.0.128" }
+optics-build = { git = "https://github.com/ming2k/optics", tag = "v0.0.136" }
 
 [dev-dependencies]
 nuo-host = { git = "https://github.com/runnuo/nuo-lib.git", tag = "v0.0.2", features = ["test-path-override"] }

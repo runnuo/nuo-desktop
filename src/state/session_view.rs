@@ -10,271 +10,9 @@ use nuo_protocol::{
 };
 use nuo_ui_view::{ToolDisplaySpec, UiNode, UiTerminalLine, UiView};
 
-/// Lightweight Markdown block representation for streaming-safe rendering in
-/// `optics-ui`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MarkdownBlock {
-    Heading {
-        level: i32,
-        text: String,
-    },
-    Paragraph(String),
-    Bullet(String),
-    Ordered {
-        number: usize,
-        text: String,
-    },
-    Task {
-        checked: bool,
-        text: String,
-    },
-    CodeBlock {
-        lang: String,
-        code: String,
-    },
-    BlockQuote(String),
-    Table {
-        headers: Vec<String>,
-        rows: Vec<Vec<String>>,
-    },
-    Rule,
-}
-
-/// Parse a Markdown string into renderable blocks (handles unclosed fenced code
-/// blocks gracefully while tokens are still streaming).
-pub fn parse_markdown_blocks(input: &str) -> Vec<MarkdownBlock> {
-    let lines: Vec<&str> = input.lines().collect();
-    let mut blocks = Vec::new();
-    let mut para_lines: Vec<&str> = Vec::new();
-    let mut in_code = false;
-    let mut code_lang = String::new();
-    let mut code_lines: Vec<&str> = Vec::new();
-    let mut quote_lines: Vec<&str> = Vec::new();
-
-    let flush_para = |para: &mut Vec<&str>, out: &mut Vec<MarkdownBlock>| {
-        if !para.is_empty() {
-            out.push(MarkdownBlock::Paragraph(para.join("\n")));
-            para.clear();
-        }
-    };
-    let flush_quote = |quote: &mut Vec<&str>, out: &mut Vec<MarkdownBlock>| {
-        if !quote.is_empty() {
-            out.push(MarkdownBlock::BlockQuote(quote.join("\n")));
-            quote.clear();
-        }
-    };
-
-    let mut i = 0usize;
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed
-            .strip_prefix("```")
-            .or_else(|| trimmed.strip_prefix("~~~"))
-        {
-            flush_para(&mut para_lines, &mut blocks);
-            flush_quote(&mut quote_lines, &mut blocks);
-            if in_code {
-                blocks.push(MarkdownBlock::CodeBlock {
-                    lang: std::mem::take(&mut code_lang),
-                    code: code_lines.join("\n"),
-                });
-                code_lines.clear();
-                in_code = false;
-            } else {
-                code_lang = rest.trim().to_string();
-                in_code = true;
-            }
-            i += 1;
-            continue;
-        }
-
-        if in_code {
-            code_lines.push(line);
-            i += 1;
-            continue;
-        }
-
-        if trimmed.is_empty() {
-            flush_para(&mut para_lines, &mut blocks);
-            flush_quote(&mut quote_lines, &mut blocks);
-            i += 1;
-            continue;
-        }
-
-        if let Some(content) = trimmed.strip_prefix('>') {
-            flush_para(&mut para_lines, &mut blocks);
-            quote_lines.push(content.strip_prefix(' ').unwrap_or(content));
-            i += 1;
-            continue;
-        }
-        flush_quote(&mut quote_lines, &mut blocks);
-
-        if let Some((level, text)) = parse_heading(trimmed) {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Heading {
-                level,
-                text: text.to_string(),
-            });
-            i += 1;
-            continue;
-        }
-
-        if is_rule(trimmed) {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Rule);
-            i += 1;
-            continue;
-        }
-
-        // GFM-style table: header row + separator row.
-        if trimmed.contains('|') && i + 1 < lines.len() && is_table_separator(lines[i + 1]) {
-            flush_para(&mut para_lines, &mut blocks);
-            let headers = split_table_row(trimmed);
-            i += 2;
-            let mut rows = Vec::new();
-            while i < lines.len() {
-                let row = lines[i].trim();
-                if row.is_empty() || !row.contains('|') {
-                    break;
-                }
-                rows.push(split_table_row(row));
-                i += 1;
-            }
-            blocks.push(MarkdownBlock::Table { headers, rows });
-            continue;
-        }
-
-        if let Some((checked, text)) = parse_task_item(trimmed) {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Task {
-                checked,
-                text: text.to_string(),
-            });
-            i += 1;
-            continue;
-        }
-
-        if let Some(item) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .or_else(|| trimmed.strip_prefix("+ "))
-        {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Bullet(item.trim().to_string()));
-            i += 1;
-            continue;
-        }
-
-        if let Some((number, text)) = parse_ordered_item(trimmed) {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Ordered {
-                number,
-                text: text.to_string(),
-            });
-            i += 1;
-            continue;
-        }
-
-        para_lines.push(line);
-        i += 1;
-    }
-
-    if in_code {
-        blocks.push(MarkdownBlock::CodeBlock {
-            lang: code_lang,
-            code: code_lines.join("\n"),
-        });
-    } else {
-        flush_quote(&mut quote_lines, &mut blocks);
-        flush_para(&mut para_lines, &mut blocks);
-    }
-
-    blocks
-}
-
-fn parse_heading(trimmed: &str) -> Option<(i32, &str)> {
-    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
-    if hashes == 0 || hashes > 6 {
-        return None;
-    }
-    let rest = trimmed.get(hashes..)?;
-    if !rest.starts_with(' ') && !rest.is_empty() {
-        return None;
-    }
-    Some((hashes as i32, rest.trim()))
-}
-
-fn is_rule(trimmed: &str) -> bool {
-    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.len() >= 3
-        && (compact.chars().all(|c| c == '-')
-            || compact.chars().all(|c| c == '*')
-            || compact.chars().all(|c| c == '_'))
-}
-
-fn parse_task_item(trimmed: &str) -> Option<(bool, &str)> {
-    let rest = trimmed
-        .strip_prefix("- [")
-        .or_else(|| trimmed.strip_prefix("* ["))
-        .or_else(|| trimmed.strip_prefix("+ ["))?;
-    let mut chars = rest.chars();
-    let mark = chars.next()?;
-    let after = chars.next()?;
-    if after != ']' {
-        return None;
-    }
-    let body = rest.get(2..)?;
-    let text = body.strip_prefix(' ').unwrap_or(body);
-    match mark {
-        ' ' => Some((false, text.trim())),
-        'x' | 'X' => Some((true, text.trim())),
-        _ => None,
-    }
-}
-
-fn parse_ordered_item(trimmed: &str) -> Option<(usize, &str)> {
-    let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits == 0 {
-        return None;
-    }
-    let after_digits = trimmed.get(digits..)?;
-    let sep = after_digits.chars().next()?;
-    if sep != '.' && sep != ')' {
-        return None;
-    }
-    let text = after_digits.get(1..)?;
-    if !text.starts_with(' ') && !text.is_empty() {
-        return None;
-    }
-    let number = trimmed.get(..digits)?.parse().ok()?;
-    Some((number, text.trim()))
-}
-
-fn is_table_separator(line: &str) -> bool {
-    let trimmed = line.trim();
-    if !trimmed.contains('-') {
-        return false;
-    }
-    let cells = split_table_row(trimmed);
-    !cells.is_empty()
-        && cells.iter().all(|cell| {
-            let c = cell.trim();
-            let c = c.strip_prefix(':').unwrap_or(c);
-            let c = c.strip_suffix(':').unwrap_or(c);
-            !c.is_empty() && c.chars().all(|ch| ch == '-')
-        })
-}
-
-fn split_table_row(line: &str) -> Vec<String> {
-    let trimmed = line.trim();
-    let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let trimmed = trimmed.strip_suffix('|').unwrap_or(trimmed);
-    trimmed
-        .split('|')
-        .map(|cell| cell.trim().to_string())
-        .collect()
-}
+pub use magimark::document::{
+    DocumentBlock as MarkdownBlock, ListMarker, parse_document as parse_markdown_blocks,
+};
 
 /// Speaker role for a rendered chat message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -552,9 +290,15 @@ pub struct UiViewState {
     pub active_tabs: HashMap<String, usize>,
     /// Explicit local choices survive a tool preview, completion and replay.
     card_overrides: HashMap<String, bool>,
+    /// Monotonic revision bumped whenever interactive view state mutates.
+    revision: u64,
 }
 
 impl UiViewState {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn card_expanded(
         &self,
         card: &ToolCard,
@@ -581,6 +325,7 @@ impl UiViewState {
 
     pub fn set_card_expanded(&mut self, call_id: String, expanded: bool) {
         self.card_overrides.insert(call_id, expanded);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn is_open(&self, key: &str, default_open: bool) -> bool {
@@ -593,6 +338,7 @@ impl UiViewState {
     pub fn toggle_open(&mut self, key: String, default_open: bool) {
         let next = !self.is_open(&key, default_open);
         self.open_overrides.insert(key, next);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn active_tab(&self, key: &str, len: usize) -> usize {
@@ -604,34 +350,33 @@ impl UiViewState {
 
     pub fn select_tab(&mut self, key: String, index: usize) {
         self.active_tabs.insert(key, index);
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
-/// Only the selected thread owns an MCP dialog. Closing it drops its snapshot.
-#[derive(Debug, Clone)]
-pub enum McpPanel {
-    Loading,
-    Reconnecting(String),
-    Ready(Vec<nuo_protocol::McpServerInfo>),
-    Unavailable,
+/// Position relative to settled dialogue. Commands never become provider messages.
+#[derive(Debug)]
+pub struct CommandRow {
+    after: usize,
+    pub record: CommandRecord,
+    pub expanded: bool,
 }
 
-impl McpPanel {
-    pub fn pending(&self) -> bool {
-        matches!(self, Self::Loading | Self::Reconnecting(_))
-    }
+pub enum TimelineRow<'a> {
+    Message(usize, &'a ChatMessage),
+    Command(usize, &'a CommandRow),
 }
 
 /// Active conversation view state for the currently subscribed thread.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct SessionView {
     pub thread_id: Option<String>,
-    pub(super) blank_target: Option<super::SessionTarget>,
     /// Only an explicit Send on the new thread page can schedule this handoff.
     pub(crate) first_prompt: Option<String>,
+    pub(crate) pending_room: Option<super::conversation::RoomSetup>,
     pub(super) snapshot_received: bool,
     pub(crate) computer: Option<ComputerUse>,
-    pub mcp_panel: Option<McpPanel>,
+    pub capabilities: Option<super::capabilities::CapabilityPanel>,
     pub provider: String,
     pub model: String,
     pub effort: Option<String>,
@@ -641,7 +386,7 @@ pub struct SessionView {
     pub provider_picker: Option<ProviderPickerSnapshot>,
     pub context_tokens: Option<usize>,
     pub todos: Vec<TodoItem>,
-    pub commands: Vec<CommandRecord>,
+    pub commands: Vec<CommandRow>,
     pub command_catalog: CommandCatalog,
     pub tool_display: std::collections::BTreeMap<String, ToolDisplaySpec>,
     pub agent_id: Option<String>,
@@ -673,6 +418,28 @@ pub struct SessionView {
 impl SessionView {
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    pub fn push_command(&mut self, record: CommandRecord) {
+        self.commands.push(CommandRow {
+            after: self.messages.len(),
+            record,
+            expanded: false,
+        });
+    }
+
+    /// Keep message indices stable for search, reasoning and tool disclosure.
+    pub fn timeline(&self) -> impl Iterator<Item = TimelineRow<'_>> {
+        let mut messages = self.messages.iter().enumerate().peekable();
+        let mut commands = self.commands.iter().enumerate().peekable();
+        std::iter::from_fn(move || {
+            if let Some((_, row)) = commands.peek()
+                && messages.peek().is_none_or(|(idx, _)| row.after <= *idx)
+            {
+                return commands.next().map(|(i, row)| TimelineRow::Command(i, row));
+            }
+            messages.next().map(|(i, msg)| TimelineRow::Message(i, msg))
+        })
     }
 
     pub fn transcript_empty(&self) -> bool {
@@ -753,6 +520,7 @@ impl SessionView {
         self.snapshot_received = true;
         self.computer = None;
         if self.thread_id.as_deref() != Some(&snap.thread_id) {
+            self.capabilities = None;
             self.ui_view_state = UiViewState::default();
         }
         self.thread_id = Some(snap.thread_id.clone());
@@ -767,7 +535,6 @@ impl SessionView {
             self.available_models = ModelOption::from_picker(picker);
         }
         self.todos = snap.todos.clone();
-        self.commands = snap.commands.clone();
         self.command_catalog = snap.command_catalog.clone().unwrap_or_default();
         self.tool_display = snap.tool_display.clone();
         self.agent_id = None;
@@ -783,7 +550,7 @@ impl SessionView {
         self.queue.clear();
         self.queue_paused = false;
         self.activity = snap.activity.clone();
-        self.messages = project_messages(&snap.messages);
+        (self.messages, self.commands) = project_history(&snap.messages, &snap.commands);
         self.streaming_text.clear();
         self.streaming_reasoning.clear();
         self.streaming_tools.clear();
@@ -909,7 +676,7 @@ impl SessionView {
                 let _ = effect;
                 let record =
                     CommandRecord::new(name.clone(), args.clone()).with_result(result.clone());
-                self.commands.push(record);
+                self.push_command(record);
             }
             RoundEvent::StreamDelta(delta) => {
                 self.is_streaming = true;
@@ -1124,6 +891,15 @@ impl SessionView {
                     && last.text == *prompt
                 {
                     self.messages.pop();
+                    // A rejected optimistic prompt no longer occupies a timeline slot.
+                    for row in self
+                        .commands
+                        .iter_mut()
+                        .rev()
+                        .take_while(|r| r.after > self.messages.len())
+                    {
+                        row.after = self.messages.len();
+                    }
                 }
                 self.is_streaming = false;
                 self.activity = None;
@@ -1272,7 +1048,27 @@ fn append_live_terminal_chunk(card: &mut ToolCard, stream: ShellStream, chunk: &
 
 /// Project durable protocol [`Message`] rows into UI [`ChatMessage`]s, pairing
 /// `Role::Tool` results back onto their originating assistant `ToolCard`s.
+#[cfg(test)]
 fn project_messages(messages: &[Message]) -> Vec<ChatMessage> {
+    project_history(messages, &[]).0
+}
+
+fn project_history(
+    messages: &[Message],
+    ledger: &[CommandRecord],
+) -> (Vec<ChatMessage>, Vec<CommandRow>) {
+    let mut commands: Vec<_> = ledger
+        .iter()
+        .cloned()
+        .map(|record| CommandRow {
+            after: 0,
+            record,
+            expanded: false,
+        })
+        .collect();
+    commands.sort_by_key(|row| row.record.timestamp);
+    let mut pending = commands.as_mut_slice();
+
     let mut out: Vec<ChatMessage> = Vec::new();
     for msg in messages {
         if msg.hidden {
@@ -1368,6 +1164,20 @@ fn project_messages(messages: &[Message]) -> Vec<ChatMessage> {
         if text.is_empty() && msg.reasoning_content.is_none() && tool_cards.is_empty() {
             continue;
         }
+        // Match the CLI's stable merge. Hidden context and tool results never
+        // split an assistant message from the cards attached to it.
+        if let Some(ms) = msg
+            .sent_at_ms
+            .or_else(|| msg.timestamp.map(|s| s.saturating_mul(1000)))
+        {
+            while pending
+                .first()
+                .is_some_and(|row| row.record.timestamp <= ms)
+            {
+                pending[0].after = out.len();
+                pending = &mut pending[1..];
+            }
+        }
         out.push(ChatMessage {
             role,
             text,
@@ -1378,7 +1188,10 @@ fn project_messages(messages: &[Message]) -> Vec<ChatMessage> {
             speaker_name: msg.speaker_name.clone(),
         });
     }
-    out
+    for row in pending {
+        row.after = out.len();
+    }
+    (out, commands)
 }
 
 /// Extract a plain-text transcript for copy/export.
@@ -1449,6 +1262,31 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn mixed_lists_keep_source_indentation() {
+        let blocks = parse_markdown_blocks("1. Projects\n   - `atlas` 项目\n\t- [x] Review");
+        assert!(matches!(
+            blocks.as_slice(),
+            [
+                MarkdownBlock::ListItem {
+                    indent: 0,
+                    marker: ListMarker::Ordered(1),
+                    ..
+                },
+                MarkdownBlock::ListItem {
+                    indent: 3,
+                    marker: ListMarker::Bullet,
+                    ..
+                },
+                MarkdownBlock::ListItem {
+                    indent: 4,
+                    marker: ListMarker::Task(true),
+                    ..
+                },
+            ]
+        ));
+    }
+
+    #[test]
     fn markdown_parser_handles_headings_bullets_and_code_blocks() {
         let src = "# Title\nHello world\n- item one\n```rust\nfn main() {}\n```\nTrailing";
         let blocks = parse_markdown_blocks(src);
@@ -1460,7 +1298,11 @@ mod tests {
                     text: "Title".to_string()
                 },
                 MarkdownBlock::Paragraph("Hello world".to_string()),
-                MarkdownBlock::Bullet("item one".to_string()),
+                MarkdownBlock::ListItem {
+                    marker: ListMarker::Bullet,
+                    indent: 0,
+                    text: "item one".to_string()
+                },
                 MarkdownBlock::CodeBlock {
                     lang: "rust".to_string(),
                     code: "fn main() {}".to_string()
@@ -1489,21 +1331,31 @@ mod tests {
         );
         assert!(matches!(
             &blocks[0],
-            MarkdownBlock::Ordered { number: 2, .. }
+            MarkdownBlock::ListItem {
+                marker: ListMarker::Ordered(2),
+                ..
+            }
         ));
         assert!(matches!(
             &blocks[1],
-            MarkdownBlock::Task { checked: true, .. }
+            MarkdownBlock::ListItem {
+                marker: ListMarker::Task(true),
+                ..
+            }
         ));
         assert!(matches!(
             &blocks[2],
-            MarkdownBlock::Task { checked: false, .. }
+            MarkdownBlock::ListItem {
+                marker: ListMarker::Task(false),
+                ..
+            }
         ));
         assert!(matches!(&blocks[3], MarkdownBlock::BlockQuote(_)));
-        assert_eq!(blocks[4], MarkdownBlock::Rule);
+        assert_eq!(blocks[4], MarkdownBlock::Divider);
         assert_eq!(
             blocks[5],
             MarkdownBlock::Table {
+                alignments: vec![magimark::TableAlign::Left, magimark::TableAlign::Left],
                 headers: vec!["A".into(), "B".into()],
                 rows: vec![vec!["1".into(), "2".into()]],
             }
@@ -1599,6 +1451,99 @@ mod tests {
         assert_eq!(view.restore_prompt.as_deref(), Some("draft"));
         assert_eq!(view.messages.len(), 1);
         assert_eq!(view.messages[0].text, "follow up");
+    }
+
+    fn names(view: &SessionView) -> Vec<&str> {
+        view.timeline()
+            .map(|row| match row {
+                TimelineRow::Message(_, m) => m.text.as_str(),
+                TimelineRow::Command(_, c) => c.record.name.as_str(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn command_keeps_its_position_across_stream_commit_and_prompt_rollback() {
+        let mut view = SessionView::default();
+        view.push_user_message("first".into());
+        view.apply_round_event("t", &RoundEvent::StreamEnd("answer".into()));
+        view.apply_round_event(
+            "t",
+            &RoundEvent::CommandResult {
+                name: "yolo".into(),
+                args: String::new(),
+                result: CommandResult::Ack {
+                    title: "Auto-approve mode ON".into(),
+                    detail: None,
+                },
+                effect: CommandEffect::Mutation,
+            },
+        );
+        assert!(!view.unattended);
+        view.apply_round_event("t", &RoundEvent::UnattendedChanged(true));
+        view.push_user_message("retry".into());
+        view.push_command(CommandRecord::new("status", ""));
+        view.apply_round_event(
+            "t",
+            &RoundEvent::UnsentInput {
+                prompt: "retry".into(),
+                images: vec![],
+            },
+        );
+        view.push_user_message("second".into());
+        view.apply_round_event("t", &RoundEvent::StreamDelta("next".into()));
+        assert_eq!(
+            names(&view),
+            ["first", "answer", "yolo", "status", "second"]
+        );
+        view.apply_round_event("t", &RoundEvent::StreamEnd(String::new()));
+        view.apply_round_event("t", &RoundEvent::UnattendedChanged(false));
+        assert_eq!(
+            names(&view),
+            ["first", "answer", "yolo", "status", "second", "next"]
+        );
+        assert!(!view.unattended);
+    }
+
+    #[test]
+    fn restored_commands_use_visible_message_times_and_stable_ties() {
+        let call = ToolCall::new("id", "read", "{}");
+        let mut reply = Message::new(Role::Assistant, "answer");
+        reply.timestamp = Some(2);
+        reply.tool_calls = Some(vec![call.clone()]);
+        let mut legacy = Message::new(Role::User, "legacy");
+        legacy.timestamp = None;
+        let messages = [
+            Message::new(Role::User, "first").with_sent_at_ms(1000),
+            Message::hidden(Role::User, "hidden").with_sent_at_ms(9000),
+            reply,
+            Message::tool_result(&call, "output").with_sent_at_ms(9000),
+            legacy,
+            Message::new(Role::User, "second").with_sent_at_ms(3001),
+        ];
+        let commands = [
+            ("tail", 4000),
+            ("yolo", 3000),
+            ("same", 3000),
+            ("before", 1000),
+            ("middle", 2000),
+        ]
+        .map(|(name, timestamp)| CommandRecord {
+            timestamp,
+            ..CommandRecord::new(name, "")
+        });
+        let mut view = SessionView::default();
+        (view.messages, view.commands) = project_history(&messages, &commands);
+        assert_eq!(
+            names(&view),
+            [
+                "before", "first", "middle", "answer", "legacy", "yolo", "same", "second", "tail"
+            ]
+        );
+        assert_eq!(view.messages[1].tool_cards[0].output, "output");
+        view.push_user_message("third".into());
+        assert_eq!(names(&view).last(), Some(&"third"));
+        assert_eq!(view.commands.last().unwrap().after, 4);
     }
 
     #[test]

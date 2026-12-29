@@ -4,15 +4,17 @@ use std::path::PathBuf;
 
 use optics_app::ui::patterns::ToastLevel;
 
+use super::capabilities::{self, CapabilityAction as Cap, CapabilityTab};
+use super::conversation::{RoomSetup, Target, matches_room, room_command};
 use crate::platform::config::RemoteProfile;
-use crate::state::session_view::{McpPanel, ModelOption, message_matches, transcript_markdown};
+use crate::state::session_view::{ModelOption, message_matches, transcript_markdown};
 use crate::state::settings::{
     AccentChoice, INSPECTOR_MAX, INSPECTOR_MIN, InspectorTab, SIDEBAR_MAX, SIDEBAR_MIN,
     SettingsTab, ThemeMode,
 };
 use crate::state::{
     ActiveBackendKind, AppState, BackendCmd, ConnectionState, DraftSource, OpeningDraft, PluginTab,
-    SessionTarget, ShellCommand, StartupMode, TabEntry, UiEvent, UserAction,
+    ShellCommand, StartupMode, TabEntry, UiEvent, UserAction,
 };
 use nuo_protocol::workflow::Timestamp;
 use nuo_protocol::{CommandResult, QueuedMessage, RoundEvent, ThreadPhase};
@@ -25,7 +27,8 @@ pub(super) fn close_modals(state: &mut AppState) {
     if let Some(view) = &mut state.session.computer {
         view.detail = None;
     }
-    state.session.mcp_panel = None;
+    state.session.capabilities = None;
+    state.target_picker = None;
     state.show_model_picker = false;
     state.local_provider.key.set("");
     state.show_plugins_drawer = false;
@@ -101,6 +104,21 @@ fn show_first_message(state: &mut AppState) {
     );
 }
 
+fn group_failed(state: &mut AppState, error: String) -> Vec<BackendCmd> {
+    state.toast(error, ToastLevel::Error);
+    if matches!(state.session.pending_room, Some(RoomSetup::Inviting(_))) {
+        state.session.pending_room = None;
+        return vec![];
+    }
+    if let Some(id) = state.session.thread_id.clone() {
+        switch_editor(state, None);
+        remove_tab_for_thread(state, &id);
+    }
+    state.session.clear();
+    state.focus_draft = true;
+    vec![BackendCmd::UnsubscribeThread, save_config(state)]
+}
+
 // The initial snapshot replaces the transcript. Wire additionally requires
 // a subsequent Ready transition before the first turn (INV-ATTACH-04).
 fn send_first_prompt(state: &mut AppState) -> Vec<BackendCmd> {
@@ -118,10 +136,15 @@ fn switch_editor(state: &mut AppState, next: Option<&str>) {
     if state.session.thread_id.as_deref() == next {
         return;
     }
-    state.session.blank_target = None;
+    if state.session.pending_room.is_some() && state.session.first_prompt.is_some() {
+        state.home_draft.set(&state.composer_buf.as_str());
+        state.composer_buf.set("");
+    }
+    state.session.pending_room = None;
     state.session.first_prompt = None;
     state.session.snapshot_received = false;
-    state.session.mcp_panel = None;
+    state.session.capabilities = None;
+    state.target_picker = None;
     state.session.computer = None;
     state.session.pending_permission = None;
     if let Some(id) = &state.session.thread_id {
@@ -162,6 +185,7 @@ fn reset_backend(state: &mut AppState) {
     state.threads.clear();
     state.local_picker = None;
     state.plugin_model = None;
+    state.plugin_model_names.clear();
     state.discover = Default::default();
     state.local_provider = Default::default();
     state.sidebar = Default::default();
@@ -206,17 +230,20 @@ fn open_local_slash(state: &mut AppState, word: &str, args: &str) -> Option<Vec<
         "new" => ShellCommand::NewThread,
         "settings" => ShellCommand::OpenSettings,
         "model" => ShellCommand::OpenModelPicker,
-        "mcp" => {
-            let mut words = args.split_whitespace();
-            let reconnect = match (words.next(), words.next(), words.next()) {
-                (None, None, None) => None,
-                (Some("reconnect"), Some(name), None) => Some(name.to_owned()),
+        "mcp" | "skills" => {
+            let action = match (word, args.split_whitespace().collect::<Vec<_>>().as_slice()) {
+                ("skills", []) => Cap::Open(CapabilityTab::Skills),
+                ("mcp", []) => Cap::Open(CapabilityTab::Mcp),
+                ("mcp", ["reconnect", name]) => Cap::Reconnect((*name).into()),
                 _ => {
-                    state.toast("Use /mcp or /mcp reconnect NAME", ToastLevel::Warning);
+                    state.toast(
+                        "Use /skills, /mcp or /mcp reconnect NAME",
+                        ToastLevel::Warning,
+                    );
                     return Some(Vec::new());
                 }
             };
-            let commands = apply_action(state, UserAction::McpServers { reconnect });
+            let commands = capabilities::apply(state, action);
             if !commands.is_empty() {
                 state.composer_buf.set("");
                 state.completions.clear();
@@ -226,6 +253,7 @@ fn open_local_slash(state: &mut AppState, word: &str, args: &str) -> Option<Vec<
         "extensions" | "marketplace" => ShellCommand::OpenExtensions,
         "plugins" => ShellCommand::OpenPlugins,
         "connections" => ShellCommand::OpenProviderConnections,
+        "workflows" if state.supports_workflows() => ShellCommand::OpenWorkflows,
         "connection" | "connect" => ShellCommand::OpenConnection,
         "theme" => ShellCommand::CycleTheme,
         "find" => ShellCommand::ToggleFind,
@@ -239,12 +267,12 @@ fn open_local_slash(state: &mut AppState, word: &str, args: &str) -> Option<Vec<
         "agent" | "role" => {
             state.composer_buf.set("");
             let role = args.trim();
-            state.selected_role = (!role.is_empty()).then(|| role.to_string());
-            state.status_message = Some(match &state.selected_role {
-                Some(id) => format!("New thread agent set to '{id}'"),
-                None => "New thread agent set to the server default".to_string(),
-            });
-            return Some(vec![save_config(state)]);
+            return Some(apply_action(
+                state,
+                UserAction::SelectTarget(Target::agent(
+                    (!role.is_empty()).then(|| role.to_string()),
+                )),
+            ));
         }
         _ => return None,
     };
@@ -279,9 +307,15 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
             state.discover.accept_artwork(icons);
             vec![]
         }
-        UiEvent::PluginDefault(model) => {
+        UiEvent::CachedArtwork(icons) => {
+            if state.managed && !state.discover.active() && state.discover.artwork.is_none() {
+                state.discover.artwork = Some(icons);
+            }
+            vec![]
+        }
+        UiEvent::PluginConnections(list) => {
             if state.managed {
-                state.plugin_model = model;
+                list.update_home(state);
             }
             vec![]
         }
@@ -295,7 +329,7 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
             state.local_provider = Default::default();
             state.threads.clear();
             state.server_plugins.clear();
-            state.selected_role = None;
+            state.change_choices(&StartupMode::Managed);
             state.managed = true;
             state.connection = ConnectionState::Ready {
                 kind: ActiveBackendKind::LocalDaemon,
@@ -334,9 +368,17 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
             cmds
         }
         UiEvent::Disconnected => {
+            let unsent = if state.session.first_prompt.is_some() {
+                state.composer_buf.as_str().into_owned()
+            } else if state.opening_draft.is_some() {
+                state.home_draft.as_str().into_owned()
+            } else {
+                String::new()
+            };
             state.connection = ConnectionState::Disconnected;
             state.server_plugins.clear();
             reset_backend(state);
+            state.home_draft.set(&unsent);
             state.server_plugins_loading = false;
             state.status_message = Some("Disconnected".to_string());
             state.toast("Disconnected", ToastLevel::Warning);
@@ -489,13 +531,13 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
                         state.home_draft.set("");
                     }
                     DraftSource::Session(source) => {
-                        state.set_default_workspace(opening.target.workspace.clone());
+                        state.set_default_workspace(opening.workspace);
                         if let Some(draft) = state.drafts.get(&source) {
                             state.composer_buf.set(draft);
                         }
                     }
                 }
-                state.session.blank_target = Some(opening.target);
+                state.session.pending_room = opening.room.map(RoomSetup::AwaitReady);
                 state.focus_draft = true;
             }
             let title = tab_title(state, &thread_id);
@@ -524,22 +566,6 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
                 return Vec::new();
             }
             state.session.apply_snapshot(&snapshot);
-            if state.session.blank_target.is_none() && state.session.transcript_empty() {
-                let workspace = state
-                    .session
-                    .workspace_root
-                    .clone()
-                    .or_else(|| state.current_thread().map(|t| PathBuf::from(&t.workspace)))
-                    .unwrap_or_default();
-                state.session.blank_target = Some(SessionTarget {
-                    workspace,
-                    role: if state.is_local() {
-                        state.selected_role.clone()
-                    } else {
-                        state.session.agent_id.clone()
-                    },
-                });
-            }
             state.completions.clear();
             if state.is_local() {
                 send_first_prompt(state)
@@ -555,8 +581,36 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
             }
             match update.phase {
                 ThreadPhase::Preparing { .. } => Vec::new(),
-                ThreadPhase::Ready => send_first_prompt(state),
+                ThreadPhase::Ready => {
+                    if !state.session.snapshot_received {
+                        return vec![];
+                    }
+                    match state.session.pending_room.as_ref() {
+                        Some(RoomSetup::AwaitConfirmation { .. } | RoomSetup::Inviting(_)) => {
+                            return vec![];
+                        }
+                        Some(RoomSetup::AwaitReady(room)) => {
+                            let text = match room_command(room) {
+                                Ok(cmd) => cmd,
+                                Err(e) => return group_failed(state, e),
+                            };
+                            state.session.pending_room = Some(RoomSetup::AwaitConfirmation {
+                                expected: room.clone(),
+                                command: text.clone(),
+                            });
+                            return vec![BackendCmd::SlashCommand {
+                                thread_id: update.thread_id,
+                                text,
+                            }];
+                        }
+                        None => {}
+                    }
+                    send_first_prompt(state)
+                }
                 ThreadPhase::Failed { message, .. } => {
+                    if state.session.pending_room.is_some() {
+                        return group_failed(state, message);
+                    }
                     state.toast(message.clone(), ToastLevel::Error);
                     state.status_message = Some(message);
                     if state.session.first_prompt.is_none() {
@@ -583,12 +637,26 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
             }
             Vec::new()
         }
-        UiEvent::McpServers { thread_id, servers } => {
-            if state.active_kind() == Some(ActiveBackendKind::LocalDaemon)
-                && state.session.thread_id.as_ref() == Some(&thread_id)
-                && state.session.mcp_panel.is_some()
+        UiEvent::Capabilities {
+            thread_id,
+            snapshot,
+        } => {
+            if state.session.thread_id.as_ref() == Some(&thread_id)
+                && let Some(panel) = &mut state.session.capabilities
             {
-                state.session.mcp_panel = Some(McpPanel::Ready(servers));
+                panel.receive(snapshot);
+            }
+            Vec::new()
+        }
+        UiEvent::SkillPreview {
+            thread_id,
+            id,
+            preview,
+        } => {
+            if state.session.thread_id.as_ref() == Some(&thread_id)
+                && let Some(panel) = &mut state.session.capabilities
+            {
+                panel.receive_preview(id, preview);
             }
             Vec::new()
         }
@@ -633,6 +701,7 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
                 return Vec::new();
             }
             state.session.clear();
+            state.view_stage.clear_session_faults();
             state.session.thread_id = Some(thread_id.clone());
             state.tabs.focus(&thread_id, None);
             Vec::new()
@@ -653,6 +722,45 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
             }
             let interrupted_mid_round = matches!(event.as_ref(), RoundEvent::RoundInterrupted(_));
             state.session.apply_round_event(&thread_id, &event);
+            if let RoundEvent::CommandResult {
+                name, args, result, ..
+            } = event.as_ref()
+                && name == "room"
+            {
+                if let Some(RoomSetup::Inviting(command)) = &state.session.pending_room
+                    && command.strip_prefix("/room ") == Some(args.as_str())
+                {
+                    state.session.pending_room = None;
+                }
+                if let Some(RoomSetup::AwaitConfirmation { expected, command }) =
+                    &state.session.pending_room
+                    && command.strip_prefix("/room ") == Some(args.as_str())
+                {
+                    if matches!(result, CommandResult::Ack { .. })
+                        && state
+                            .session
+                            .room
+                            .as_ref()
+                            .is_some_and(|r| matches_room(expected, r))
+                    {
+                        state.session.pending_room = None;
+                        return send_first_prompt(state);
+                    }
+                    return group_failed(
+                        state,
+                        match result {
+                            CommandResult::Error { message, .. } => message.clone(),
+                            _ => "Server did not confirm the selected group".into(),
+                        },
+                    );
+                }
+                if let CommandResult::Error { message, .. } = result {
+                    state.toast(message.clone(), ToastLevel::Error);
+                }
+            }
+            if state.session.pending_room.is_some() && completed {
+                return group_failed(state, "Group setup interrupted".into());
+            }
             if let Some(prompt) = state.session.restore_prompt.take() {
                 state.composer_buf.set(&prompt);
                 state.status_message = Some("Unsent prompt restored to composer".to_string());
@@ -722,14 +830,28 @@ pub fn apply_event(state: &mut AppState, event: UiEvent) -> Vec<BackendCmd> {
             state.toast(summary, ToastLevel::Info);
             Vec::new()
         }
-        UiEvent::BackendError(err) => {
-            if state
-                .session
-                .mcp_panel
-                .as_ref()
-                .is_some_and(McpPanel::pending)
+        UiEvent::SlashFailed {
+            thread_id,
+            text,
+            error,
+        } => {
+            if state.session.thread_id.as_ref() != Some(&thread_id) {
+                return vec![];
+            }
+            if matches!(&state.session.pending_room,Some(RoomSetup::AwaitConfirmation{command,..}|RoomSetup::Inviting(command)) if command==&text)
             {
-                state.session.mcp_panel = Some(McpPanel::Unavailable);
+                return group_failed(state, error);
+            }
+            state.toast(error, ToastLevel::Error);
+            vec![]
+        }
+        UiEvent::BackendError(err) => {
+            if let Some(panel) = &mut state.session.capabilities
+                && panel.pending
+            {
+                panel.pending = false;
+                panel.preview_id = None;
+                panel.error = Some("Request failed. Refresh to check the current status.".into());
             }
             state.pending_setup = None;
             if state.pending_wait_change.take().is_some() {
@@ -801,9 +923,7 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
                 }
                 _ => unreachable!(),
             };
-            if state.managed != (mode == StartupMode::Managed) {
-                state.selected_role = None;
-            }
+            state.change_choices(&mode);
             state.managed = mode == StartupMode::Managed;
             state.connection = ConnectionState::Connecting {
                 label: mode.progress().into(),
@@ -1008,10 +1128,7 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
             if state.opening_draft.is_some() {
                 return vec![];
             }
-            if state.session.thread_id.is_none()
-                || (matches!(action, UserAction::CreateThread)
-                    && state.blank_workspace() == Some(state.default_workspace()))
-            {
+            if state.session.thread_id.is_none() {
                 state.focus_draft = true;
                 return vec![];
             }
@@ -1060,13 +1177,37 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
             };
             let id = uuid::Uuid::new_v4();
             let project = workspace.display().to_string();
-            let role = state.selected_role.clone();
+            let (role, room) = if !state.supports_targets() {
+                (None, None)
+            } else if matches!(source, DraftSource::Session(_)) {
+                (state.session.agent_id.clone(), state.session.room.clone())
+            } else if let Target::Group(name) = &state.choices.selected {
+                let Some(room) = state.choices.group(name).cloned() else {
+                    state.toast("Select an existing group", ToastLevel::Error);
+                    return vec![];
+                };
+                if let Err(error) = state.validate_group(&room) {
+                    state.toast(error, ToastLevel::Error);
+                    return vec![];
+                }
+                (None, Some(room))
+            } else {
+                let role = state.choices.selected.role();
+                if role.is_some_and(|id| state.blocked_agent(id)) {
+                    state.toast("This agent requires approval", ToastLevel::Error);
+                    return vec![];
+                }
+                (role.map(str::to_owned), None)
+            };
+            let role = room
+                .as_ref()
+                .and_then(|g| g.members.first())
+                .map(|m| m.id.clone())
+                .or(role);
             state.opening_draft = Some(OpeningDraft {
                 id,
-                target: SessionTarget {
-                    workspace,
-                    role: role.clone(),
-                },
+                workspace,
+                room,
                 source,
             });
             switch_editor(state, None);
@@ -1091,6 +1232,7 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
                 return vec![save_config(state)];
             }
             state.session.clear();
+            state.view_stage.clear_session_faults();
             state.session.thread_id = Some(thread_id.clone());
             state
                 .rename_title_buf
@@ -1130,48 +1272,9 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
             state.session.computer = None;
             Vec::new()
         }
-        UserAction::McpServers { reconnect } => {
-            if state.active_kind() != Some(ActiveBackendKind::LocalDaemon) {
-                state.toast(
-                    "Use Client mode with a local Socket connection for MCP",
-                    ToastLevel::Warning,
-                );
-                return Vec::new();
-            }
-            let Some(thread_id) = state.session.thread_id.clone() else {
-                state.toast("Open a thread to view MCP servers", ToastLevel::Warning);
-                return Vec::new();
-            };
-            if !state.is_idle() || state.session.activity.is_some() {
-                state.toast(
-                    "Wait until the thread is idle to manage MCP servers",
-                    ToastLevel::Warning,
-                );
-                return Vec::new();
-            }
-            if state
-                .session
-                .mcp_panel
-                .as_ref()
-                .is_some_and(McpPanel::pending)
-            {
-                return Vec::new();
-            }
-            close_modals(state);
-            if reconnect.as_deref() == Some("tessera") {
-                state.session.computer = None;
-            }
-            state.session.mcp_panel = Some(match &reconnect {
-                Some(name) => McpPanel::Reconnecting(name.clone()),
-                None => McpPanel::Loading,
-            });
-            vec![BackendCmd::McpServers {
-                thread_id,
-                reconnect,
-            }]
-        }
+        UserAction::Capability(action) => capabilities::apply(state, action),
         UserAction::SendPrompt(raw) => {
-            if state.session.first_prompt.is_some() {
+            if state.session.first_prompt.is_some() || state.session.pending_room.is_some() {
                 return Vec::new();
             }
             let text = raw.trim().to_string();
@@ -1289,12 +1392,97 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
                 answers: pending.selected,
             }]
         }
-        UserAction::SelectRole(role) => {
-            state.selected_role = role.clone();
-            state.status_message = Some(match role {
-                Some(id) => format!("New thread agent set to '{id}'"),
-                None => "New thread agent set to the server default".to_string(),
-            });
+        UserAction::MentionMember(id) => {
+            if !state
+                .session
+                .room
+                .as_ref()
+                .is_some_and(|room| room.members.iter().any(|m| m.id == id))
+                || !nuo_protocol::is_valid_agent_definition_id(&id)
+            {
+                return vec![];
+            }
+            let mut draft = state.composer_buf.as_str().into_owned();
+            if !draft.is_empty() && !draft.ends_with(char::is_whitespace) {
+                draft.push(' ');
+            }
+            draft.push_str(&format!("@{id} "));
+            if draft.len() >= super::COMPOSER_CAPACITY {
+                state.toast("Draft too long to add this mention", ToastLevel::Error);
+                return vec![];
+            }
+            state.composer_buf.set(&draft);
+            state.last_completion_draft = draft;
+            state.completions.clear();
+            state.target_picker = None;
+            state.focus_draft = true;
+            vec![]
+        }
+        UserAction::Invite(id) => {
+            let (Some(text), Some(thread_id)) =
+                (state.invite(&id), state.session.thread_id.clone())
+            else {
+                return vec![];
+            };
+            state.session.pending_room = Some(RoomSetup::Inviting(text.clone()));
+            state.target_picker = None;
+            vec![BackendCmd::SlashCommand { thread_id, text }]
+        }
+        UserAction::DeleteGroup(name) => {
+            state
+                .choices
+                .groups
+                .retain(|g| g.name.as_ref() != Some(&name));
+            let target = Target::Group(name);
+            state.choices.recent.retain(|t| *t != target);
+            if state.choices.selected == target {
+                state.choices.selected = Target::Default;
+            }
+            state.target_picker = Some(Default::default());
+            vec![save_config(state)]
+        }
+        UserAction::SaveGroup(room) => {
+            let Some(name) = room.name.clone() else {
+                return vec![];
+            };
+            if let Err(error) = state.validate_group(&room) {
+                state.toast(error, ToastLevel::Error);
+                return vec![];
+            }
+            let editing = state.target_picker.as_ref().and_then(|p| p.editing.clone());
+            if state.choices.group(&name).is_some() && editing.as_ref() != Some(&name) {
+                state.toast("Choose a unique group name", ToastLevel::Error);
+                return vec![];
+            }
+            if let Some(old) = editing {
+                state
+                    .choices
+                    .groups
+                    .retain(|g| g.name.as_ref() != Some(&old));
+                state
+                    .choices
+                    .recent
+                    .retain(|t| *t != Target::Group(old.clone()));
+            }
+            state.choices.groups.push(room);
+            apply_action(state, UserAction::SelectTarget(Target::Group(name)))
+        }
+        UserAction::SelectTarget(target) => {
+            if let Target::Group(name) = &target
+                && state.choices.group(name).is_none()
+            {
+                return vec![];
+            }
+            if let Target::Agent(id) = &target
+                && state.blocked_agent(id)
+            {
+                state.toast("This agent requires approval", ToastLevel::Error);
+                return vec![];
+            }
+            state.choices.select(target);
+            state.target_picker = None;
+            state.focus_draft = true;
+            state.status_message = Some(format!("New conversations · {}", state.target_label()));
             vec![save_config(state)]
         }
         UserAction::SwitchModel { provider, model } => {
@@ -1396,6 +1584,12 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
                 text: String::new(),
             }]
         }
+        UserAction::ToggleCommandDetails(index) => {
+            if let Some(row) = state.session.commands.get_mut(index) {
+                row.expanded = !row.expanded;
+            }
+            vec![]
+        }
         UserAction::ToggleReasoning { msg_idx } => {
             match msg_idx {
                 Some(idx) => {
@@ -1423,6 +1617,21 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
         }
         UserAction::SelectUiTab { key, index } => {
             state.session.ui_view_state.select_tab(key, index);
+            Vec::new()
+        }
+        UserAction::RetryUiScope(scope) => {
+            state.view_stage.retry_scope(&scope);
+            Vec::new()
+        }
+        UserAction::ReportUiRenderIssue { scope, reason } => {
+            let prompt = format!(
+                "The visual output (scope `{scope}`) failed to render locally in Nuo Desktop: {reason}. \
+                 Please simplify the visual or reduce its element/label count and render it again."
+            );
+            state.composer_buf.set(&prompt);
+            state.focus_draft = true;
+            state.status_message =
+                Some("Drafted render error feedback — send to notify the agent".to_string());
             Vec::new()
         }
         UserAction::CopyText(text) => vec![BackendCmd::CopyToClipboard(text)],
@@ -1483,7 +1692,6 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
             }
             let tab = match state.active_kind() {
                 Some(ActiveBackendKind::LocalDaemon) => PluginTab::Server,
-                Some(ActiveBackendKind::Remote) => PluginTab::Workflows,
                 _ => PluginTab::Desktop,
             };
             apply_action(state, UserAction::OpenPluginTab(tab))
@@ -1569,6 +1777,9 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
                 ShellCommand::OpenProviderConnections => {
                     super::discover::apply(state, super::discover::DiscoverAction::Connections)
                 }
+                ShellCommand::OpenWorkflows => {
+                    super::discover::apply(state, super::discover::DiscoverAction::Workflows)
+                }
                 ShellCommand::OpenConnection => {
                     apply_action(state, UserAction::ToggleConnectionPanel)
                 }
@@ -1576,8 +1787,9 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
                     super::discover::apply(state, super::discover::DiscoverAction::Resume)
                 }
                 ShellCommand::OpenPlugins => apply_action(state, UserAction::TogglePluginsDrawer),
-                ShellCommand::OpenMcp => {
-                    apply_action(state, UserAction::McpServers { reconnect: None })
+                ShellCommand::OpenMcp => capabilities::apply(state, Cap::Open(CapabilityTab::Mcp)),
+                ShellCommand::OpenSkills => {
+                    capabilities::apply(state, Cap::Open(CapabilityTab::Skills))
                 }
                 ShellCommand::ToggleFind => apply_action(state, UserAction::ToggleFind),
                 ShellCommand::CopyTranscript => apply_action(state, UserAction::CopyTranscript),
@@ -1763,8 +1975,10 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
                 && view.detail.is_some()
             {
                 view.detail = None;
-            } else if state.session.mcp_panel.is_some() {
-                state.session.mcp_panel = None;
+            } else if state.session.capabilities.is_some() {
+                state.session.capabilities = None;
+            } else if state.target_picker.take().is_some() {
+                state.focus_draft = true;
             } else if state.show_model_picker {
                 state.show_model_picker = false;
                 state.local_provider.key.set("");
@@ -1777,16 +1991,9 @@ pub fn apply_action(state: &mut AppState, action: UserAction) -> Vec<BackendCmd>
             } else if state.show_plugins_drawer {
                 state.show_plugins_drawer = false;
             } else if state.discover.active() {
-                let query = if state.discover.connections_page() {
-                    &mut state.discover.connection_query
-                } else {
-                    &mut state.discover.query
-                };
-                if query.as_str().is_empty() {
+                if !state.discover.clear_search() {
                     return super::discover::apply(state, super::discover::DiscoverAction::Close);
                 }
-                query.set("");
-                state.discover.focus_search = true;
             } else if state.find.open {
                 state.find.open = false;
                 state.find.current = 0;
@@ -1833,9 +2040,15 @@ pub fn palette_commands(state: &AppState) -> Vec<ShellCommand> {
     if state.session.is_streaming {
         commands.insert(0, ShellCommand::InterruptRound);
     }
-    if state.active_kind() == Some(ActiveBackendKind::LocalDaemon)
-        && state.session.thread_id.is_some()
+    if state.supports_workflows() {
+        commands.push(ShellCommand::OpenWorkflows);
+    }
+    if matches!(
+        state.active_kind(),
+        Some(ActiveBackendKind::LocalDaemon | ActiveBackendKind::Remote)
+    ) && state.session.thread_id.is_some()
     {
+        commands.push(ShellCommand::OpenSkills);
         commands.push(ShellCommand::OpenMcp);
     }
     for thread in &state.threads {
@@ -1854,23 +2067,6 @@ pub fn palette_commands(state: &AppState) -> Vec<ShellCommand> {
         }
     }
     commands
-}
-
-/// Compute the command descriptor for a completed command record for rendering.
-pub fn command_result_summary(record: &nuo_protocol::CommandRecord) -> String {
-    match &record.result {
-        Some(CommandResult::Ack { title, detail }) => {
-            if let Some(detail) = detail
-                && !detail.is_empty()
-            {
-                format!("{title}\n{}", detail.join("\n"))
-            } else {
-                title.clone()
-            }
-        }
-        Some(result) => result.to_text(),
-        None => String::new(),
-    }
 }
 
 #[cfg(test)]
@@ -1941,7 +2137,10 @@ mod tests {
             assert_eq!(state.home_draft.as_str(), "unsent draft");
         }
         apply_action(&mut state, UserAction::SetWorkspace("/next".into()));
-        apply_action(&mut state, UserAction::SelectRole(Some("review".into())));
+        apply_action(
+            &mut state,
+            UserAction::SelectTarget(Target::Agent("review".into())),
+        );
         let commands = apply_action(&mut state, UserAction::SubmitDraft);
         assert!(
             matches!(commands.as_slice(), [BackendCmd::CreateThread {project, role: Some(role), draft_id: Some(_)}] if project == "/next" && role == "review")
@@ -2114,7 +2313,7 @@ mod tests {
         use crate::platform::plugins::DesktopPluginChange;
         for (kind, tab) in [
             (ActiveBackendKind::Local, PluginTab::Desktop),
-            (ActiveBackendKind::Remote, PluginTab::Workflows),
+            (ActiveBackendKind::Remote, PluginTab::Desktop),
             (ActiveBackendKind::LocalDaemon, PluginTab::Server),
         ] {
             let mut state = ready_state(kind);
@@ -2485,8 +2684,8 @@ mod tests {
         let submit = |state: &mut AppState, text: &str| {
             apply_action(state, UserAction::SendPrompt(text.into()))
         };
-        for kind in [ActiveBackendKind::Local, ActiveBackendKind::Remote] {
-            let mut state = ready_state(kind);
+        {
+            let mut state = ready_state(ActiveBackendKind::Local);
             state.session.thread_id = Some("t".into());
             assert!(!palette_commands(&state).contains(&ShellCommand::OpenMcp));
             assert!(submit(&mut state, "/mcp").is_empty());
@@ -2507,9 +2706,9 @@ mod tests {
         state.composer_buf.set("/mcp reconnect tessera");
         assert_eq!(
             submit(&mut state, "/mcp reconnect tessera"),
-            [BackendCmd::McpServers {
+            [BackendCmd::Capability {
                 thread_id: "t".into(),
-                reconnect: Some("tessera".into()),
+                action: Cap::Reconnect("tessera".into()),
             }]
         );
         assert!(state.composer_buf.as_str().is_empty());
@@ -2524,19 +2723,19 @@ mod tests {
         state.session.thread_id = Some("a".into());
         assert_eq!(
             apply_action(&mut state, UserAction::SendPrompt("/mcp".into())),
-            [BackendCmd::McpServers {
+            [BackendCmd::Capability {
                 thread_id: "a".into(),
-                reconnect: None
+                action: Cap::Refresh
             }]
         );
-        let reply = |id: &str| UiEvent::McpServers {
+        let reply = |id: &str| UiEvent::Capabilities {
             thread_id: id.into(),
-            servers: vec![],
+            snapshot: Default::default(),
         };
         apply_event(&mut state, reply("b"));
-        assert!(matches!(state.session.mcp_panel, Some(McpPanel::Loading)));
+        assert!(state.session.capabilities.as_ref().unwrap().pending);
         apply_event(&mut state, reply("a"));
-        assert!(matches!(state.session.mcp_panel, Some(McpPanel::Ready(_))));
+        assert!(!state.session.capabilities.as_ref().unwrap().pending);
         apply_action(&mut state, UserAction::CloseTopOverlay);
         apply_event(&mut state, reply("a"));
         assert!(!state.modal_open());
@@ -2779,7 +2978,7 @@ mod tests {
         late.thread_id = "other".into();
         assert!(apply_event(&mut state, UiEvent::ThreadSnapshotLoaded(Box::new(late))).is_empty());
         assert_eq!(state.session.thread_id.as_deref(), Some("t-1"));
-        assert!(state.blank_workspace().is_none());
+        assert!(state.session.pending_room.is_none());
         let cmds = apply_event(&mut state, UiEvent::ThreadSnapshotLoaded(Box::new(snap)));
         assert_eq!(
             cmds,
@@ -2790,7 +2989,7 @@ mod tests {
         assert_eq!(state.session.effort.as_deref(), Some("high"));
         assert_eq!(state.session.thinking, Some(true));
         assert_eq!(state.session.round_counter, 2);
-        assert!(state.blank_workspace().is_none());
+        assert!(state.session.pending_room.is_none());
     }
 
     #[test]

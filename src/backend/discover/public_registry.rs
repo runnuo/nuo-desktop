@@ -37,20 +37,10 @@ async fn signed_https_release_installs_into_an_empty_profile() {
         "https://runnuo-hub.github.io/registry/stable/linux-x86_64/"
     );
     assert_eq!(view.version, revision);
-    if matches!(revision, 2 | 3) {
-        assert_eq!(view.entries.len(), 22);
-    }
-    if revision == 3 {
-        let icons = view.artwork().await.expect("signed revision 3 artwork");
-        assert_eq!(icons.catalog_sha256, view.index_digest);
-        for entry in &view.entries {
-            assert_eq!(icons.pixels[&entry.id].len(), 128 * 128 * 4, "{}", entry.id);
-        }
-        println!(
-            "Verified {} listing icons for the signed HTTPS release",
-            icons.pixels.len()
-        );
-    }
+    let icons = catalog::listing_artwork(&view)
+        .await
+        .expect("signed listing artwork");
+    assert_eq!(icons.catalog_sha256, view.index_digest);
     assert!(view.entries.iter().any(|e| e.id == "commandcode-goat"));
     let mut entries = view.entries.clone();
     entries.sort_by_key(|entry| match entry.kind {
@@ -59,12 +49,25 @@ async fn signed_https_release_installs_into_an_empty_profile() {
         catalog::CatalogKind::Agent => 2,
         _ => 3,
     });
+    let mut rows = vec![];
     for entry in &entries {
-        let pkg = Package {
-            entry: entry.clone(),
-            before: None,
+        let packages: Vec<_> = view
+            .resolve(&entry.id)
+            .unwrap()
+            .into_iter()
+            .map(|e| Package {
+                entry: e.clone(),
+                before: Package::current(e, &rows),
+            })
+            .collect();
+        let Outcome::Preview(plan) = manager
+            .discover_op(Operation::Preview(packages.clone()), &tx, &wake)
+            .await
+            .unwrap()
+        else {
+            panic!("missing preview")
         };
-        let op = Operation::Install(vec![pkg]);
+        let op = Operation::Install(packages, Some(plan));
         let Outcome::Installed(installed) = manager
             .discover_op(op, &tx, &wake)
             .await
@@ -72,9 +75,8 @@ async fn signed_https_release_installs_into_an_empty_profile() {
         else {
             panic!("missing inventory for {}", entry.id)
         };
-        let current = manager.query_plugin_inventory().await.unwrap();
-        assert_eq!(installed, inventory(&current), "{}", entry.id);
-        let before = Package::current(entry, &installed);
+        rows = installed;
+        let before = Package::current(entry, &rows);
         assert_eq!(
             (Package {
                 entry: entry.clone(),

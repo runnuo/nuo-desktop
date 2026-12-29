@@ -14,8 +14,9 @@ import tomllib
 from tessera_model import counter_model
 
 DESKTOP = Path(__file__).resolve().parents[1]
-SERVER = DESKTOP.parent / "nuo-server"
-TESSERA = DESKTOP.parent.parent / "tessera-local"
+SERVER = DESKTOP.with_name("nuo-server-local" if DESKTOP.name == "nuo-desktop-local" else "nuo-server")
+ORG = DESKTOP.parent.parent if DESKTOP.parent.name in {"workspace", "main"} else DESKTOP.parent
+DEFAULT_TESSERA = ORG.parent / "tessera-desktop/workspace/tessera-local"
 GOAT = DESKTOP.parent / "nuo-ext-commandcode-goat/dist/commandcode-goat"
 ROLE = DESKTOP / "examples/tessera-window"
 PEER = "mcp_scopes::mcp_external_window_peer"
@@ -99,7 +100,7 @@ allow_tools = {json.dumps(tools)}
 """)
 
 
-def run(home, server, desktop, harness, key, model, evidence_dir):
+def run(home, server, desktop, tessera, harness, key, model, evidence_dir):
     peer_dir = home / "peer"
     for name in ("peer", "project", "nuo-server/state", "nuo-server/config"):
         (home / name).mkdir(mode=0o700, parents=True)
@@ -123,7 +124,7 @@ def run(home, server, desktop, harness, key, model, evidence_dir):
             plugin("approve", "provider", "commandcode-goat")
     record.unlink(missing_ok=True)
     test_env = dict(env, TESSERA_AUTOMATION_BACKEND="headless", TESSERA_MCP_PEER_DIR=str(peer_dir))
-    with process([harness, "--ignored", "--exact", PEER], TESSERA, test_env) as compositor:
+    with process([harness, "--ignored", "--exact", PEER], tessera, test_env) as compositor:
         peer = wait_record(compositor, peer_dir / "ready.json")
         try:
             with nullcontext() if key else counter_model(peer["window_id"]) as url:
@@ -170,7 +171,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", metavar="MODEL", help="billable Command Code GOAT vision model")
     parser.add_argument("--evidence", type=Path, help="new directory for Desktop review, comparison, captures and event counts")
+    parser.add_argument("--tessera", type=Path, default=DEFAULT_TESSERA,
+                        help="Path to the Tessera checkout for the private compositor")
     args = parser.parse_args()
+    tessera = args.tessera.resolve()
+    if not (tessera / "Cargo.toml").is_file():
+        parser.error(f"missing Tessera checkout at {tessera}, pass --tessera PATH")
     secret = os.environ.pop("COMMANDCODE_API_KEY", None)
     if args.live and not secret:
         parser.error("--live requires COMMANDCODE_API_KEY")
@@ -184,10 +190,10 @@ if __name__ == "__main__":
                 or package["root_url"] != "https://api.commandcode.ai/provider/v1"
                 or package["permissions"]["allow_domains"] != ["api.commandcode.ai"]):
             parser.error("unexpected Command Code GOAT package")
-    subprocess.run(["cargo", "build", "--locked", "--bins"], cwd=TESSERA, check=True)
+    subprocess.run(["cargo", "build", "--locked", "--bins"], cwd=tessera, check=True)
     server = executable(SERVER, "build", "--bin", "nuo-server")
     desktop = executable(DESKTOP, "test", "--bin", "nuo-desktop", "--no-run")
-    harness = executable(TESSERA, "test", "-p", "tessera-tests", "--test", "e2e", "--no-run")
+    harness = executable(tessera, "test", "-p", "tessera-tests", "--test", "e2e", "--no-run")
     with tempfile.TemporaryDirectory(prefix="nuo-counter-") as tmp:
-        run(Path(tmp).resolve(), server, desktop, harness,
+        run(Path(tmp).resolve(), server, desktop, tessera, harness,
             secret if args.live else None, args.live or "counter-1", args.evidence)

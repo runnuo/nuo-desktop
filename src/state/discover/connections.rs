@@ -72,6 +72,21 @@ impl ConnectionList {
         candidate
     }
 
+    pub(in crate::state) fn update_home(&self, state: &mut AppState) {
+        state.plugin_model = self.default_model();
+        state.plugin_model_names = self
+            .options
+            .iter()
+            .filter(|m| !m.display_name.trim().is_empty())
+            .map(|m| {
+                (
+                    (m.provider.clone(), m.model.clone()),
+                    m.display_name.clone(),
+                )
+            })
+            .collect();
+    }
+
     fn default_model(&self) -> Option<(String, String)> {
         self.rows
             .iter()
@@ -94,10 +109,6 @@ impl Discover {
                 self.accept_artwork(icons);
             }
         }
-    }
-
-    pub fn connections_page(&self) -> bool {
-        self.in_connections
     }
 
     pub fn account(&self) -> Option<&ConnectionInfo> {
@@ -153,7 +164,7 @@ impl Discover {
                 })
         }) {
             self.error = Some(
-                "This provider needs review in Extensions before you can change credentials."
+                "This provider needs review in Marketplace before you can change credentials."
                     .into(),
             );
             return;
@@ -363,8 +374,8 @@ pub(super) fn received(state: &mut AppState, mut list: ConnectionList) -> Vec<Ba
     if state.active_kind() != Some(super::ActiveBackendKind::LocalDaemon) {
         return vec![];
     }
+    list.update_home(state);
     let d = &mut state.discover;
-    state.plugin_model = list.default_model();
     if state.session.thread_id.is_some() {
         state.session.available_models = std::mem::take(&mut list.options);
     }

@@ -4,8 +4,7 @@ use super::{
     theme,
 };
 use crate::state::{AppState, ConnectionState, UserAction};
-use crate::ui::hints::Hint;
-use optics_app::ui::{Align, Color, Frame, Input, Insets, Style, key, mods};
+use optics_app::ui::{Align, Color, Frame, Input, Insets, Rect, Style, key, mods};
 
 pub fn build(
     state: &mut AppState,
@@ -13,7 +12,8 @@ pub fn build(
     input: &Input,
     actions: &mut Vec<UserAction>,
     m: &LayoutMetrics,
-) {
+) -> Option<Rect> {
+    let mut anchor = None;
     let p = theme::palette(f);
     let ready = state.active_kind().is_some();
     let needs_provider = state.needs_provider();
@@ -26,19 +26,29 @@ pub fn build(
     f.column()
         .flex(1.)
         .align(Align::Center)
-        .cross(Align::Stretch)
+        .items_stretch()
         .gap(6.)
         .show(|f| {
             hero(state, f, m);
             f.spacer(if compact { 8. } else { 16. });
             f.column()
-                .cross(Align::Stretch)
+                .items_stretch()
                 .gap(10.)
-                .padding(Insets::trbl(16., 12., 12., 16.))
+                .padding(Insets::trbl(
+                    if state.supports_targets() { 10. } else { 16. },
+                    12.,
+                    12.,
+                    16.,
+                ))
                 .corner_radii(20.)
                 .bg(p.composer_fill)
                 .shadow(p.raised_shadow)
                 .show(|f| {
+                    if state.supports_targets() {
+                        f.row().show(|f| {
+                            anchor = Some(recipient(state, f, m));
+                        });
+                    }
                     if ready {
                         let shortcut = !state.modal_open()
                             && !f.has_open_overlay()
@@ -57,7 +67,16 @@ pub fn build(
                             .multiline(true)
                             .rows(if compact { 2 } else { 3 })
                             .width(m.dock_w - 32.)
-                            .placeholder("Ask Nuo anything…")
+                            .placeholder(
+                                if matches!(
+                                    state.choices.selected,
+                                    crate::state::conversation::Target::Group(_)
+                                ) {
+                                    "Message the group, or @mention a member…"
+                                } else {
+                                    "Ask anything…"
+                                },
+                            )
                             .readonly(waiting || shortcut)
                             .style(
                                 Style::new()
@@ -85,7 +104,7 @@ pub fn build(
                         .show();
                     }
                     f.row().items_center().gap(8.).show(|f| {
-                        if !waiting && needs_provider && !super::composer::has_agents(state) {
+                        if !waiting && needs_provider {
                             f.push_style(Style::new().with_fg(p.icon_muted));
                             f.icon(icons.chat, 16.);
                             f.pop_style();
@@ -112,38 +131,33 @@ pub fn build(
                             && state.active_kind()
                                 == Some(crate::state::ActiveBackendKind::LocalDaemon)
                         {
-                            let label = state.plugin_model.as_ref().map_or_else(
-                                || "Connections".to_owned(),
-                                |(connection, model)| format!("{connection} / {model}"),
-                            );
+                            let (label, tip) = match &state.plugin_model {
+                                Some(route) => (
+                                    state
+                                        .plugin_model_names
+                                        .get(route)
+                                        .unwrap_or(&route.1)
+                                        .as_str(),
+                                    format!("{} / {} (Ctrl+M)", route.0, route.1),
+                                ),
+                                None => (
+                                    "Connections",
+                                    "Choose a connection and model (Ctrl+M)".into(),
+                                ),
+                            };
                             if super::composer::picker(
                                 state,
                                 f,
                                 "discover_model",
                                 icons.model,
-                                &label,
-                                "Choose a connection and model for new threads (Ctrl+M)",
-                                (m.dock_w * 0.36).clamp(40., 240.),
+                                label,
+                                &tip,
+                                (m.dock_w - 140. * state.text_scale).clamp(40., 400.),
                             )
                             .clicked
                             {
                                 actions.push(UserAction::OpenModelPicker);
                             }
-                            if super::composer::has_agents(state) {
-                                super::composer::agent_picker(
-                                    state,
-                                    f,
-                                    actions,
-                                    (m.dock_w * 0.40).clamp(32., 260.),
-                                );
-                            }
-                        } else if !waiting && super::composer::has_agents(state) {
-                            super::composer::agent_picker(
-                                state,
-                                f,
-                                actions,
-                                (m.dock_w - 192. * state.text_scale).clamp(32., 260.),
-                            );
                         }
                         super::flex_spacer(f);
                         let label = if state.opening_draft.is_some() {
@@ -171,6 +185,15 @@ pub fn build(
                         let (button, ()) = f
                             .row()
                             .id_label("start_session", label)
+                            .tooltip(if waiting {
+                                ""
+                            } else if needs_provider {
+                                "Choose a provider and model for new threads"
+                            } else if ready {
+                                "Send the first message"
+                            } else {
+                                "Run mode"
+                            })
                             .height(34.)
                             .padding_xy(15., 0.)
                             .gap(8.)
@@ -198,20 +221,7 @@ pub fn build(
                                 }
                                 f.pop_style();
                             });
-                        start |= button
-                            .hint(
-                                &state.hints,
-                                if waiting {
-                                    ""
-                                } else if needs_provider {
-                                    "Choose a provider and model for new threads"
-                                } else if ready {
-                                    "Send the first message"
-                                } else {
-                                    "Run mode"
-                                },
-                            )
-                            .clicked;
+                        start |= button.clicked;
                     });
                 });
             if ready {
@@ -220,16 +230,16 @@ pub fn build(
                         && !state.session.unattended
                         && state.session.confinement != Some(false);
                     let label = if m.dock_w / state.text_scale < 400. {
-                        "Extensions"
+                        "Marketplace"
                     } else {
-                        "Browse extensions"
+                        "Browse packages"
                     };
                     let reserved = if browse {
                         f.measure_text(label, text::SMALL * state.text_scale).width + 64.
                     } else {
                         0.
                     };
-                    f.column().flex(1.).cross(Align::Stretch).show(|f| {
+                    f.column().flex(1.).items_stretch().show(|f| {
                         super::workspace::picker(state, f, actions, m, reserved);
                     });
                     if browse
@@ -258,39 +268,82 @@ pub fn build(
         });
     }
     f.pop_id();
+    anchor
+}
+
+fn recipient(state: &mut AppState, f: &mut Frame<'_>, m: &LayoutMetrics) -> Rect {
+    let p = theme::palette(f);
+    let target = &state.choices.selected;
+    let info = state.target_info(target, &state.agents());
+    let accessible = format!("Chat with {}", info.label);
+    let group = matches!(target, crate::state::conversation::Target::Group(_));
+    let width = (m.dock_w - if group { 154. } else { 98. }).max(1.);
+    let (button, _) = f
+        .row()
+        .id_label("conversation_target", &accessible)
+        .height(34.0_f32.max(24. * state.text_scale))
+        .items_center()
+        .gap(7.)
+        .padding_xy(7., 0.)
+        .corner_radii(9.)
+        .disabled(state.opening_draft.is_some())
+        .style(
+            Style::new()
+                .with_bg_hover(p.hover)
+                .with_bg_pressed(p.pressed),
+        )
+        .show(|f| {
+            super::identity::recipient_avatar(f, state, target, &info.label);
+            f.text(&info.label)
+                .size(text::UI)
+                .weight(580.)
+                .color(p.text)
+                .max_width(width)
+                .ellipsis()
+                .show();
+            super::marketplace::glyph(f, state.icons.down, 13., p.muted);
+        });
+    if info.unavailable {
+        f.text(&info.detail)
+            .size(text::SMALL)
+            .color(p.warning)
+            .max_width(m.dock_w - 32.)
+            .wrap(true)
+            .show();
+    }
+    if button.clicked {
+        state.target_picker = Some(Default::default());
+    }
+    button.rect
 }
 
 fn hero(state: &AppState, f: &mut Frame<'_>, m: &LayoutMetrics) {
     let p = theme::palette(f);
     let compact = m.window_h < 610. || state.text_scale > 1.25;
+    let size = if compact { 21. } else { 26. };
     f.column()
-        .cross(Align::Center)
+        .items_center()
         .gap(if compact { 8. } else { 16. })
         .show(|f| {
-            if m.window_h >= 465. {
-                f.icon(state.icons.aurora, if compact { 44. } else { 68. });
+            if !compact || m.window_h >= 520. {
+                f.icon(state.icons.aurora, if compact { 36. } else { 54. });
             }
-            f.text(
-                if state.session.thread_id.is_some()
-                    || state.threads.iter().any(|t| t.message_count > 0)
-                {
-                    "What shall we build?"
-                } else {
-                    "Welcome to Nuo"
-                },
-            )
-            .size(if compact { 21. } else { 27. })
-            .weight(590.)
-            .color(p.text)
-            .show();
+            let label = if state.session.pending_room.is_some() {
+                "Preparing group…"
+            } else if state.active_kind().is_some() {
+                "What can I help with?"
+            } else {
+                "Welcome to Nuo"
+            };
+            f.text(label).size(size).weight(590.).color(p.text).show();
         });
 }
 
-pub fn heading(f: &mut Frame<'_>, state: &AppState, m: &LayoutMetrics) {
+pub fn heading(f: &mut Frame<'_>, state: &mut AppState, m: &LayoutMetrics) {
     f.column()
         .flex(1.)
         .align(Align::End)
-        .cross(Align::Center)
+        .items_center()
         .gap(16.)
         .show(|f| {
             hero(state, f, m);

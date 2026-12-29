@@ -1,10 +1,10 @@
 # Nuo Desktop
 
-Native GPU-accelerated desktop workbench for **Nuo**, built on [`nuo-lib`](../nuo-lib) and [`optics`](../../optics).
+Native GPU-accelerated desktop workbench for **Nuo**, built on [`nuo-lib`](https://github.com/runnuo/nuo-lib) and [`optics`](https://github.com/ming2k/optics).
 
-[Local verification](docs/dev/guides/local-verification.md)
+[Local verification](docs/dev/guides/local-verification.md) · [Vendored Magimark](vendor/magimark/README.md)
 
-[Artwork](assets/README.md) · [Icons](docs/dev/screenshots/icons.png) · [Commands](docs/dev/screenshots/commands.png) · [Extensions](docs/dev/screenshots/marketplace.png) · [Connections](docs/dev/screenshots/connections.png) · [Manage plugins](docs/dev/screenshots/plugins.png) · [First launch](docs/dev/screenshots/welcome.png) · [Workspace](docs/dev/screenshots/workspace.png) · [New thread](docs/dev/screenshots/new-session.png) · [Switch workspace](docs/dev/screenshots/switch-workspace.png) · [Delete thread](docs/dev/screenshots/delete-session.png) · [Conversation](docs/dev/screenshots/session.png) · [Compact layout](docs/dev/screenshots/compact.png)
+[Artwork](assets/README.md) · [Icons](docs/dev/screenshots/icons.png) · [Commands](docs/dev/screenshots/commands.png) · [Marketplace](docs/dev/screenshots/marketplace.png) · [Connections](docs/dev/screenshots/connections.png) · [Manage plugins](docs/dev/screenshots/plugins.png) · [First launch](docs/dev/screenshots/welcome.png) · [Workspace](docs/dev/screenshots/workspace.png) · [New thread](docs/dev/screenshots/new-session.png) · [Switch workspace](docs/dev/screenshots/switch-workspace.png) · [Delete thread](docs/dev/screenshots/delete-session.png) · [Conversation](docs/dev/screenshots/session.png) · [Compact layout](docs/dev/screenshots/compact.png)
 
 ## Run mode
 
@@ -25,10 +25,10 @@ Switching run modes or servers clears in-memory drafts and the local queue. If y
 
 ## Provider connections
 
-Install each provider once in **Extensions → Providers**. It can have any number of named connections, each with its own credentials and model list. You can leave a provider installed without setting up an account. You can chat without choosing an agent.
+Install each provider once in **Marketplace → Providers**. It can have any number of named connections, each with its own credentials and model list. You can leave a provider installed without setting up an account. You can chat without choosing an agent.
 
-1. If you already installed **Command Code GOAT**, open [Connections](docs/dev/screenshots/connections.png) in the sidebar. Otherwise, choose **Command Code GOAT** from **Connect provider** or **Extensions → Providers**. Review the publisher, endpoint, permissions and package digest. Choose **Install and approve**. A successful installation from Standalone starts **Local plugins** and preserves the new thread draft.
-2. Select an installed provider on the first connection screen or choose **Add connection** and pick a provider. You can also start from [Extensions → Installed](docs/dev/screenshots/installed-providers.png).
+1. If you already installed **Command Code GOAT**, open [Connections](docs/dev/screenshots/connections.png) in the sidebar. Otherwise, choose **Command Code GOAT** from **Connect provider** or **Marketplace → Providers**. Review the publisher, endpoint, permissions and package digest. Choose **Install and approve**. A successful installation from Standalone starts **Local plugins** and preserves the new thread draft.
+2. Select an installed provider on the first connection screen or choose **Add connection** and pick a provider. You can also start from [Marketplace → Installed](docs/dev/screenshots/installed-providers.png).
 3. [Name the connection](docs/dev/screenshots/add-connection.png), for example **Personal**, enter its API key and choose **Save connection**. For a browser provider, choose **Sign in**, copy the link into your browser and enter the device code if requested. Keep the link and code private.
 4. To add another account, choose **+** beside [the provider group](docs/dev/screenshots/connection-group.png) in Connections and name it **Work**. Existing names, including `desktop-commandcode-goat`, remain available. Names must be unique on the server.
 5. Open a connection and choose a model to set the default for new threads. On Home, Ctrl+M lets you search connections and models. In an open thread, Ctrl+M opens that thread’s model picker. Choosing a default in Connections preserves the active thread and its draft.
@@ -55,22 +55,59 @@ Standalone starts with built-in chat. It needs no agent package. The local
 `developer` identity has a todo tool and optional retrieval. For agent
 packages and tools such as shell or filesystem, use Local plugins or Client.
 
-Open **Extensions → Scenarios → Development** to review the developer
+Open **Marketplace → Scenarios → Development** to review the developer
 agent with its filesystem, shell, code search and web tools. Approval selects
 the agent for new threads. Choose your project folder before sending a task.
 Check each grant carefully. Native tools can execute code as your user.
 
-In Local plugins or Client, use the agent selector or `/agent NAME` to select the
-definition for the next thread. Existing threads retain their own agent
-state. The previous `/role` command remains available as an alias.
+In Local plugins or Client, open a [new thread](docs/dev/screenshots/workspace.png).
+Click the [recipient](docs/dev/screenshots/recipient-hover.png) at the top of the composer to
+[choose an agent or group](docs/dev/screenshots/targets.png). **Nuo** uses
+the server default. Search by name or agent ID. Press Enter to select a
+single matching result without sending the draft. Type in the composer
+to reuse the current selection. Press Escape or click outside the picker
+to dismiss it. In [compact windows](docs/dev/screenshots/agent-compact.png),
+[scroll through the results](docs/dev/screenshots/targets-compact.png) or type to filter them. The commands
+`/agent NAME` and `/role NAME` still select an agent for future threads.
 
-## MCP servers
+Choose **Create group**, enter a name and select two to eight agents in
+speaking order. **Save and select** keeps your draft and shows the
+[group on Home](docs/dev/screenshots/group.png). Click the edit icon
+beside a group to change or delete the template. Local plugins and local
+server discovery remember separate choices. Direct WebSocket choices last
+for the current connection.
 
-In **Client → Socket** mode, open an idle thread and choose **MCP servers**
-in Ctrl+K or type `/mcp`. **Refresh** reads the current status and tool names.
-**Reconnect** or `/mcp reconnect tessera` reconnects one configured server
-and discovers its tools again. This leaves trust decisions unchanged.
-Review user assets in the Nuo CLI before connecting to a new local command.
+Click the name above an open conversation to see participants or invite
+another agent. Invited agents can see the conversation. An invitation only
+changes that thread. In a group, click a participant to insert a mention,
+type `@agent-id` to address a member directly or use
+`@all` to address everyone within the turn limit. New groups default to
+four speaker turns per message. Use `/room max-turns 8` to raise the limit
+for the current thread.
+
+## Skills and MCP servers
+
+Open a server-backed thread and click the book beside the prompt, or press
+Ctrl+K and select **Skills** or **MCP servers**. Both tabs use the current
+thread. **Refresh** reads the latest inventory without reconnecting.
+
+- Type `/skills` to search by name, description, source or tag. **Details**
+  shows the version, availability and full description. **Preview** reads
+  up to 16 KiB of the instructions. **Insert into prompt** appends an
+  eligible `@skill:name` mention to the unsent draft. A tool-only skill
+  remains available through `use_skill`.
+- Type `/mcp` to find a configured server or tool. Open **Details** to
+  inspect connection status, tool descriptions and requirements. Toggle a
+  server or individual tool, or use **Reconnect** to rediscover tools.
+  `/mcp reconnect tessera` targets one configured server.
+
+Use **Local plugins** or **Client → Socket** for previews and changes. Make
+changes while the thread is idle. Skill switches affect future requests in
+this live session. They preserve past messages and leave configuration and
+trust intact. Review quarantined assets in the Nuo CLI under **Alt+K →
+Workspace Trust**. WebSocket connections support browsing and inserting
+mentions. Standalone has no server inventory. Use matching Wire 54 builds of
+Desktop and Server.
 
 The [Tessera Window agent](examples/tessera-window/agent.toml) uses a reviewed
 window group for computer use. It requires a separately configured Tessera MCP
@@ -131,11 +168,19 @@ Client mode uses server storage and the server's role policy. Management
 requires native IPC. Explicit and fallback WebSocket connections cannot
 perform these operations. Existing chat content survives revocation.
 
-## Extensions
+## Marketplace
 
-Choose **Extensions** in the sidebar or press Ctrl+Shift+X. On Home, choose
-**Browse extensions** beside the workspace picker. When the sidebar is hidden,
-use the Extensions icon in the title bar. In a thread, type `/extensions`.
+Browse independent providers, tools, agents, skills, workflows and bundles.
+A tool package may export several operations. A bundle lists packages to
+install together. Its receipt can be forgotten while keeping the members.
+The skill review includes the full instructions and destination. Desktop
+installs in the current local server profile. The CLI also offers project,
+shared and role scopes. See the [catalog guide](docs/dev/guides/catalog.md).
+
+
+Choose **Marketplace** in the sidebar or press Ctrl+Shift+X. On Home, choose
+**Browse packages** beside the workspace picker. When the sidebar is hidden,
+use the Marketplace icon in the title bar. In a thread, type `/extensions`.
 Browsing keeps your thread and unsent draft in place.
 
 Press Ctrl+F to search by name, ID, description, publisher or endpoint.
@@ -156,7 +201,7 @@ Expand **Package details** to inspect the package ID and copy the SHA-256 digest
 On Linux x86-64, [Nuo Hub](https://runnuo-hub.github.io/registry/) provides
 a signed catalog. Use **Refresh catalog** to check for updates. Desktop
 downloads package files when you install them. The optional offline bundle
-has 19 packages for first use. See the [catalog guide](docs/dev/guides/catalog.md)
+has 21 packages for first use. See the [catalog guide](docs/dev/guides/catalog.md)
 for verification and caching.
 
 Finish the current turn before installing. A successful first installation
@@ -166,16 +211,23 @@ Over WebSocket you can browse the catalog and inspect package details.
 
 ## Plugins and workflows
 
-Choose **Extensions → Manage** or type `/plugins` in a thread. The initial
+Open [Workflows](docs/dev/screenshots/workflows.png) in the sidebar to
+search schedules, inspect plan history and run available actions. In
+**Local plugins** or **Client**, you can also choose **Workflows** in
+Ctrl+K or type `/workflows` in a thread. Use **Browse workflows** to
+find packages in **Marketplace**. After installation, **Configure** opens
+the workspace page filtered by package ID. Opening the page never runs
+a workflow.
+
+Choose **Marketplace → Manage** or type `/plugins` in a thread. The initial
 management tab follows the active connection.
 
 | Tab | Available with | Actions |
 | --- | --- | --- |
 | Desktop | All modes, including offline | Install display plugins and tool renderers, inspect choices and reload local files |
 | Server | Local plugins or Client over native IPC | Install a package folder, activate members, manage approvals and reload providers, tools or agents |
-| Workflows | Local plugins or Client | Search schedules, refresh available actions and run shared operations |
 
-For the Runnuo development workspace, use the package ID in the manifest to locate each built package. The paths below start at the workspace root, one level above `nuo-desktop`.
+For the Runnuo development workspace, use the package ID in the manifest to locate each built package. The paths below start at the workspace root, one level above `nuo-desktop-local`.
 
 | Example | What to select | Where |
 | --- | --- | --- |
@@ -196,7 +248,7 @@ tool calls and live questions to ABI 2's agent steps. ABI 4 can also receive
 JSON up to 16 KiB from a successful tool call. Background runs without
 an owner response window return no choice. User answers grant no write access.
 
-In Client mode over native IPC, open a saved thread and choose **Workflows → Set up workflow**
+In Local plugins or Client over native IPC, open a saved thread and choose **Workflows → Set up workflow**
 on an installed preset with a manual trigger. Enter a fresh plan ID and an
 optional objective. The workflow declares its editable fields. Change the
 record count to add or remove rows. Fill every new row. For Scout, review
@@ -245,6 +297,11 @@ a separate request. Remote connections receive no runtime snapshot.
 
 ## Working with threads
 
+[Command receipts](docs/dev/screenshots/transcript.png) stay with the surrounding
+messages. Expand an approval receipt to read the original explanation.
+When auto-approval is active, choose **Auto-approve on** below the composer
+to review its scope. Use `/auto-approve off` to restore interactive prompts.
+
 **New thread** and Ctrl+N focus the same in-memory draft. Type a task and choose **Send** or press Enter. Shift+Enter adds a line. The first send creates the thread and submits the message once the thread is ready. An empty draft creates no history entry. Existing empty records stay on disk and are hidden from the sidebar and command palette.
 
 Use **New folder** in the Threads heading to organize history. Drag a thread onto a folder or onto the heading to move it back to the top level. Escape cancels a drag. The **…** menu on a thread provides the same moves, pinning and deletion. Moving a pinned thread unpins it. The folder menu offers rename and removal. Removing a folder keeps its threads. Folder names and membership are local desktop preferences.
@@ -263,7 +320,7 @@ Nuo owns the [SVG sources](assets/README.md) for its controls, wordmark and land
 
 ## Desktop plugins
 
-**Extensions → Manage → Desktop** and **Settings → Plugins** show display choices, active and disabled IDs, diagnostics and tool recommendations. Choose **Reload desktop** to reread local manifests after a file or CLI change. This works offline and leaves the server inventory alone.
+**Marketplace → Manage → Desktop** and **Settings → Plugins** show display choices, active and disabled IDs, diagnostics and tool recommendations. Choose **Reload desktop** to reread local manifests after a file or CLI change. This works offline and leaves the server inventory alone.
 
 For link cards on compatible Web search results, choose **Install renderer…** and select a local `web-desktop.json` file. Desktop validates it and reloads local bindings on success. The installer refuses to replace an existing ID. Recommendations never install anything automatically.
 
@@ -304,7 +361,7 @@ The native workbench uses Optics primitives throughout.
 
 - **Shell** includes a 48px title bar, connection controls, a resizable sidebar and inspector, and transient notifications.
 - **Sidebar** supports personal folders, drag and drop, filtering, pinned threads and confirmed deletion.
-- **Extensions** opens a searchable catalog in the main workspace. Package review and provider setup use dialogs.
+- **Marketplace** opens a searchable catalog in the main workspace. Package review and provider setup use dialogs.
 - **Conversation timeline** uses a centered 696pt thread column, right-aligned user bubbles, flat assistant prose, streaming Markdown (headings, lists, task lists, blockquotes, tables, rules, inline emphasis/code/links, syntax-colored code blocks with copy), compact thought/tool rows with declarative `UiView` rendering, command-ledger rows, and in-thread find with match highlighting.
 - **Composer** includes a workspace selector below the editor, a model and attachment toolbar, floating slash/mention suggestions anchored above the card, server `CommandCatalog` and built-in commands, wire `CompleteComposer` round trips, file mention insertion, model selection and next-thread roles on Wire, Stop/Send/Queue controls, task pill, and follow-up queue with pause/resume/remove/clear.
 - **Overlays** include Settings (Appearance / General / Providers / Plugins / Shortcuts / About), a searchable model picker with favorites/effort/thinking/key status, connection/profile manager, plugin admission manager, command palette (`Palette`), and permission / ask-user / stdin checkpoints.
@@ -351,38 +408,46 @@ cargo run -- --client --connect ws://127.0.0.1:9800
 | `Ctrl/Cmd+Alt+B` | Toggle inspector |
 | `Ctrl/Cmd+,` | Settings |
 | `Ctrl/Cmd+M` | Model picker |
-| `Ctrl/Cmd+Shift+X` | Open Extensions |
-| `Ctrl/Cmd+F` | Search Connections, Extensions or the current transcript |
-| `Ctrl/Cmd+W` | Leave Connections or Extensions, or close the current thread |
+| `Ctrl/Cmd+Shift+X` | Open Marketplace |
+| `Ctrl/Cmd+F` | Search Connections, Marketplace or the current transcript |
+| `Ctrl/Cmd+W` | Leave Connections or Marketplace, or close the current thread |
 | `Ctrl/Cmd+Shift+T` | Reopen closed thread |
 | `Ctrl/Cmd+Tab` / `Shift` | Cycle through open threads |
 | `Ctrl/Cmd+1…9` | Jump to thread by opening order |
 | `Enter` | Send (or queue follow-up while streaming) |
 | `Shift+Enter` | Insert newline |
 | `Ctrl/Cmd+Enter` | Alternate send |
-| `Esc` | Dismiss a dialog, palette or find bar. In Connections or Extensions, clear the search or return to the workspace |
+| `Esc` | Dismiss a dialog, palette or find bar. In Connections or Marketplace, clear the search or return to the workspace |
 
 ## Wire integration test
 
-Run from this checkout with the daemon sources and their build dependencies alongside it. The server fixture starts a private daemon and runs this project's assertions.
+Run from the linked checkout with `../nuo-server-local` alongside it.
+The server fixture starts a private daemon and runs this project's assertions.
+From a primary checkout or a flat CI checkout, use `../nuo-server` instead.
 
 ```sh
-(cd ../nuo-server && cargo build --locked --bin nuo-server)
-python3 ../nuo-server/scripts/check_wire.py --peer python3 scripts/check_wire.py
+(cd ../nuo-server-local && cargo build --locked --bin nuo-server)
+python3 ../nuo-server-local/scripts/check_wire.py --peer python3 scripts/check_wire.py
 ```
 
 ## Linked development checkout
 
-Develop in `runnuo/nuo-desktop` on branch `local`. Keep `main` in
-`runnuo-release/nuo-desktop`. For the first setup, start in `runnuo-release/nuo-desktop` with
-the sibling dependencies checked out in `runnuo/`.
+Use `runnuo/workspace/nuo-desktop-local/` on branch `local` for development.
+The primary checkout is `runnuo/main/nuo-desktop/` on `main`. Keep
+`nuo-lib` and `nuo-agent` under `runnuo/workspace/`.
+Desktop also needs `runnuo/optics` pointing to the Optics source checkout.
+
+Check `git worktree list` before creating a checkout. For a new branch,
+run these commands from `runnuo/main/nuo-desktop/`. If `local` already exists
+without a checkout, use `git worktree add ../../workspace/nuo-desktop-local local`
+for the second command.
 
 ```sh
 python3 scripts/dev.py setup
-git worktree add -b local ../../runnuo/nuo-desktop main
+git worktree add -b local ../../workspace/nuo-desktop-local main
 ```
 
-Skip creation for an existing linked checkout. In `runnuo/nuo-desktop` run
+Skip creation for an existing checkout. From `runnuo/workspace/nuo-desktop-local/` run
 
 ```sh
 git status --short --branch

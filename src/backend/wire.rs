@@ -340,17 +340,15 @@ impl Socket {
                             send_and_wake(tx, UiEvent::PermissionsCleared { thread_id }, &wake)
                                 .await;
                         } else if let AgentResponse::ThreadContext(context) = response {
-                            if self.kind() == ActiveBackendKind::LocalDaemon {
-                                send_and_wake(
-                                    tx,
-                                    UiEvent::McpServers {
-                                        thread_id,
-                                        servers: context.mcp,
-                                    },
-                                    &wake,
-                                )
-                                .await;
-                            }
+                            send_and_wake(
+                                tx,
+                                UiEvent::Capabilities {
+                                    thread_id,
+                                    snapshot: context.into(),
+                                },
+                                &wake,
+                            )
+                            .await;
                         } else {
                             forward_agent_response(tx, response, &wake).await
                         }
@@ -423,24 +421,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_requests_use_typed_native_ipc_only() {
+    async fn capability_mutations_use_typed_native_ipc_only() {
         let mut manager = BackendManager::new();
         let (tx, mut rx) = mpsc::channel(4);
         manager.req_tx = Some(tx);
         for kind in [ActiveBackendKind::Remote, ActiveBackendKind::Local] {
             manager.active_kind = Some(kind);
-            assert!(manager.mcp_servers("id".into(), None).is_err());
             assert!(
                 manager
-                    .mcp_servers("id".into(), Some("tessera".into()))
+                    .capability(
+                        "id".into(),
+                        CapabilityAction::ToggleSkill {
+                            name: "a".into(),
+                            enabled: false
+                        }
+                    )
+                    .is_err()
+            );
+            assert!(
+                manager
+                    .capability("id".into(), CapabilityAction::Reconnect("tessera".into()))
                     .is_err()
             );
             assert!(rx.try_recv().is_err());
         }
         manager.active_kind = Some(ActiveBackendKind::LocalDaemon);
-        manager.mcp_servers("id".into(), None).unwrap();
         manager
-            .mcp_servers("id".into(), Some("tessera".into()))
+            .capability("id".into(), CapabilityAction::Refresh)
+            .unwrap();
+        manager
+            .capability("id".into(), CapabilityAction::Reconnect("tessera".into()))
             .unwrap();
         assert!(matches!(rx.try_recv(), Ok(Command::Request {
             thread_id: Some(id),
@@ -660,7 +670,7 @@ mod tests {
             );
         }
         assert!(matches!(events.recv().await,
-            Some(UiEvent::McpServers { thread_id, servers }) if thread_id == "b" && servers.is_empty()));
+            Some(UiEvent::Capabilities { thread_id, snapshot }) if thread_id == "b" && snapshot.mcp.is_empty()));
         assert!(matches!(events.recv().await,
             Some(UiEvent::ThreadPhaseChanged(update)) if update.thread_id == "b" && update.phase == nuo_protocol::ThreadPhase::Ready));
         assert!(matches!(events.recv().await, Some(UiEvent::Disconnected)));
@@ -703,6 +713,103 @@ mod tests {
         }
     }
 
+    async fn next_inventory(
+        rx: &mut mpsc::Receiver<UiEvent>,
+        id: &str,
+    ) -> crate::state::capabilities::Inventory {
+        loop {
+            if let UiEvent::Capabilities {
+                thread_id,
+                snapshot,
+            } = rx.recv().await.unwrap()
+            {
+                assert_eq!(thread_id, id);
+                return snapshot;
+            }
+        }
+    }
+
+    async fn check_live_capabilities(
+        manager: &mut BackendManager,
+        rx: &mut mpsc::Receiver<UiEvent>,
+        name: &str,
+    ) {
+        manager
+            .create_thread(std::env::var("NUO_HOME").unwrap(), None, None)
+            .await
+            .unwrap();
+        let id = loop {
+            match rx.recv().await.unwrap() {
+                UiEvent::ThreadSnapshotLoaded(snap) => break snap.thread_id,
+                UiEvent::BackendError(err) => panic!("thread failed: {err}"),
+                _ => {}
+            }
+        };
+        let unavailable = manager
+            .preview_skill("unsubscribed".into(), name.into())
+            .await;
+        assert!(unavailable.is_none());
+        assert!(
+            manager
+                .preview_skill(id.clone(), "../SKILL.md".into())
+                .await
+                .is_none()
+        );
+        for enabled in [true, false, true] {
+            manager
+                .capability(
+                    id.clone(),
+                    CapabilityAction::ToggleSkill {
+                        name: name.into(),
+                        enabled,
+                    },
+                )
+                .unwrap();
+            let snapshot = next_inventory(rx, &id).await;
+            let skill = snapshot.skills.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(skill.enabled, enabled);
+            assert_eq!(skill.session_disabled, !enabled);
+            assert_eq!(skill.tags, ["review"]);
+            assert!(!format!("{snapshot:?}").contains("Private fixture body"));
+            let preview = manager.preview_skill(id.clone(), name.into()).await;
+            assert_eq!(
+                preview.as_ref().map(|p| p.body.as_str()),
+                enabled.then_some("Private fixture body")
+            );
+            manager
+                .complete_composer(Some(id.clone()), 1, "@skill:".into(), 7)
+                .unwrap();
+            loop {
+                if let UiEvent::ComposerCompletions { items, .. } = rx.recv().await.unwrap() {
+                    assert_eq!(
+                        items.iter().any(|s| s.label == format!("@skill:{name}")),
+                        enabled
+                    );
+                    break;
+                }
+            }
+        }
+
+        use nuo_protocol::{McpConnectionFailure, McpServerState as State};
+        let blocked = State::Failed(McpConnectionFailure::TrustRequired);
+        let toggle = |enabled| CapabilityAction::ToggleServer {
+            name: "fixture".into(),
+            enabled,
+        };
+        for (action, expected) in [
+            (CapabilityAction::Refresh, State::Disabled),
+            (toggle(true), blocked),
+            (CapabilityAction::Reconnect("fixture".into()), blocked),
+            (toggle(false), State::Disabled),
+        ] {
+            manager.capability(id.clone(), action).unwrap();
+            let inventory = next_inventory(rx, &id).await;
+            let server = inventory.mcp.iter().find(|s| s.name == "fixture").unwrap();
+            assert_eq!(server.state, expected);
+            assert!(server.tool_names.is_empty() && inventory.tools.is_empty());
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires a private running daemon with NUO_HOME, DAEMON_URL and DAEMON_TOKEN"]
     async fn desktop_live_ipc_then_authenticated_websocket() {
@@ -711,8 +818,9 @@ mod tests {
         let url = std::env::var("DAEMON_URL").unwrap();
         let token = Some(std::env::var("DAEMON_TOKEN").unwrap());
         assert!(std::env::var_os("NUO_HOME").is_some());
+        let (tx, mut rx) = bridge::UiSender::channel(256);
         let ipc = manager
-            .connect(StartupMode::LocalDaemon, None, wake.clone())
+            .connect(StartupMode::LocalDaemon, Some(tx), wake.clone())
             .await
             .unwrap();
         let mut info = discovery::discover().await.unwrap();
@@ -810,11 +918,29 @@ mod tests {
                 .unwrap();
             assert!(view.fallback.contains(id));
         }
+        if let Ok(name) = std::env::var("NUO_TEST_SKILL") {
+            timeout(
+                Duration::from_secs(30),
+                check_live_capabilities(&mut manager, &mut rx, &name),
+            )
+            .await
+            .unwrap();
+        }
         let remote = manager
             .connect(StartupMode::Remote { url, token }, None, wake)
             .await
             .unwrap();
         assert_eq!(remote.kind, ActiveBackendKind::Remote);
+        assert!(
+            manager
+                .send_control(ControlRequest::PreviewSkill {
+                    thread_id: "remote".into(),
+                    name: "wire-review".into()
+                })
+                .await
+                .unwrap_err()
+                .contains("owner_ipc_required")
+        );
         assert!(
             manager
                 .send_control(data())

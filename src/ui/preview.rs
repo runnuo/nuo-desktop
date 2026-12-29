@@ -19,6 +19,10 @@ fn capture_workbench() {
     let mut pages = vec![
         "welcome",
         "workspace",
+        "targets",
+        "group",
+        "agent-compact",
+        "targets-compact",
         "provider",
         "opening",
         "new-session",
@@ -28,8 +32,10 @@ fn capture_workbench() {
         "socket",
         "websocket",
         "session",
+        "transcript",
         "compact",
         "plugins",
+        "workflows",
         "icons",
     ];
     // The regular workbench preview also works in a source-only checkout.
@@ -67,22 +73,76 @@ fn capture_workbench() {
             endpoint: "in-process".into(),
         };
         state.workspace_path = "/projects/atlas".into();
-        if name == "workspace" {
+        if matches!(
+            name,
+            "workspace" | "targets" | "group" | "agent-compact" | "targets-compact"
+        ) {
             state.connection = ConnectionState::Ready {
                 kind: ActiveBackendKind::LocalDaemon,
                 endpoint: "ipc".into(),
             };
-            state.server_plugins.push(crate::state::PluginSummary {
-                kind: nuo_protocol::PluginKind::Agent,
-                id: "review".into(),
-                name: "Reviewer".into(),
-                admission: nuo_protocol::PluginAdmission::Trusted,
-                version: None,
-                runtime: "data".into(),
-                description: None,
-                keywords: vec![],
-            });
-            state.selected_role = Some("review".into());
+            state.managed = true;
+            let route = (
+                "Studio".to_string(),
+                "deepseek/deepseek-v4-flash-fast".to_string(),
+            );
+            state
+                .plugin_model_names
+                .insert(route.clone(), "DeepSeek V4 Flash Fast".into());
+            state.plugin_model = Some(route);
+            for (id, label, description) in [
+                (
+                    "developer",
+                    "Software Developer",
+                    "Software engineering, debugging, code review & repository workflows",
+                ),
+                (
+                    "review",
+                    "Reviewer",
+                    "Reviews code and checks for regressions",
+                ),
+                (
+                    "operator",
+                    "Operator",
+                    "Maintains systems and infrastructure",
+                ),
+            ] {
+                state.server_plugins.push(crate::state::PluginSummary {
+                    kind: nuo_protocol::PluginKind::Agent,
+                    id: id.into(),
+                    name: label.into(),
+                    admission: nuo_protocol::PluginAdmission::Trusted,
+                    version: None,
+                    runtime: "data".into(),
+                    description: Some(description.into()),
+                    keywords: vec![],
+                });
+            }
+            state
+                .choices
+                .select(crate::state::conversation::Target::Agent(
+                    "developer".into(),
+                ));
+        }
+        if matches!(name, "targets" | "group" | "targets-compact") {
+            let mut group = nuo_protocol::RoomConfig::new(vec![
+                nuo_protocol::RoomMember::new("developer", "Software Developer"),
+                nuo_protocol::RoomMember::new("operator", "Operator"),
+                nuo_protocol::RoomMember::new("review", "Reviewer"),
+            ])
+            .unwrap();
+            group.name = Some("Engineering team".into());
+            state.choices.groups.push(group);
+            if name == "group" {
+                state
+                    .choices
+                    .select(crate::state::conversation::Target::Group(
+                        "Engineering team".into(),
+                    ));
+                state.theme_mode = ThemeMode::Light;
+            } else {
+                state.target_picker = Some(Default::default());
+            }
         }
         if matches!(name, "run-mode" | "socket" | "websocket") {
             use crate::state::ConnectionPage;
@@ -122,6 +182,15 @@ fn capture_workbench() {
         }
         if name.starts_with("discover") || matches!(name, "connections" | "connection-picker") {
             discover_page(&mut state, name, catalog.as_ref().unwrap());
+        } else if name == "workflows" {
+            use crate::state::{discover::DiscoverAction, reducer};
+            state.connection = ConnectionState::Ready {
+                kind: ActiveBackendKind::LocalDaemon,
+                endpoint: "ipc".into(),
+            };
+            state.managed = true;
+            reducer::apply_action(&mut state, UserAction::Discover(DiscoverAction::Workflows));
+            assert!(!state.modal_open());
         } else if !matches!(name, "welcome" | "provider") {
             for (index, (project, title)) in [
                 ("atlas", "Review search changes"),
@@ -157,6 +226,47 @@ fn capture_workbench() {
         }
         if name == "delete-session" {
             state.pending_delete = Some("0".into());
+        }
+        if name == "transcript" {
+            state.connection = ConnectionState::Ready {
+                kind: ActiveBackendKind::LocalDaemon,
+                endpoint: "ipc".into(),
+            };
+            state.managed = true;
+            state.session.agent_id = Some("developer".into());
+            state.session.agent_name = Some("Software Developer".into());
+            state.session.model = "DeepSeek V4 Flash Fast".into();
+            state.session.thread_id = Some("0".into());
+            state.tabs.focus("0", Some("Review search changes"));
+            for (role, text) in [
+                (ChatRole::User, "帮我看一下项目结构，搜索功能从哪里开始读？"),
+                (
+                    ChatRole::Assistant,
+                    "搜索功能的入口在 `src/search.rs`，可以按下面的顺序阅读。\n\n1. **索引构建**\n   - `index.rs` 负责收集工作区文件。\n   - `tokenizer.rs` 将中英文内容拆成关键词。\n2. **查询与展示**\n   - `query.rs` 负责匹配和排序。\n   - `results.rs` 根据文件的 `id` 保留当前选择。\n\n建议先跑一次 `cargo test search`，再看查询结果如何更新。",
+                ),
+            ] {
+                state.session.messages.push(ChatMessage {
+                    role,
+                    text: text.into(),
+                    reasoning: None,
+                    reasoning_expanded: false,
+                    tool_cards: vec![],
+                    speaker_id: None,
+                    speaker_name: None,
+                });
+            }
+            state.session.unattended = true;
+            state.session.push_command(nuo_protocol::CommandRecord::new("yolo", "").with_result(
+                nuo_protocol::CommandResult::Ack {
+                    title: "Auto-approve mode ON".into(),
+                    detail: Some(vec!["Tool permissions and confirmable commands are auto-approved without prompts".into(),
+                    "Not persisted to allowlist; hard deny rules remain enforced".into()]),
+                },
+            ));
+            state
+                .session
+                .push_user_message("先检查一下测试覆盖情况。".into());
+            state.session.is_streaming = false;
         }
         if matches!(name, "session" | "compact") {
             state.session.model = "Claude Sonnet".into();
@@ -227,7 +337,7 @@ fn capture_workbench() {
             );
             state.show_plugins_drawer = true;
         }
-        let (w, h) = if name == "compact" {
+        let (w, h) = if matches!(name, "compact" | "agent-compact" | "targets-compact") {
             state.text_scale = 1.25;
             (760, 520)
         } else {
@@ -269,8 +379,17 @@ fn capture_workbench() {
             assert_quiet_input(&mut app, A11yRole::TextField, "search_threads");
             assert_quiet_input(&mut app, A11yRole::TextArea, draft);
         }
-        if name == "new-session" {
-            let row = app.find(A11yRole::Button, "Extensions").unwrap().bounds;
+        if matches!(name, "workspace" | "new-session") {
+            let (role, label, prefix) = if name == "workspace" {
+                (
+                    A11yRole::None,
+                    "Chat with Software Developer",
+                    "recipient-hover",
+                )
+            } else {
+                (A11yRole::Button, "Marketplace", "hover")
+            };
+            let row = app.find(role, label).unwrap().bounds;
             // click_at emits move, down, up. Only pass the move to the UI.
             hover_only.set(true);
             app.click_at(row.x + row.w * 0.6, row.y + row.h * 0.5)
@@ -279,7 +398,7 @@ fn capture_workbench() {
             skip_buttons.set(false);
             app.step_frames(15, 1. / 30.).unwrap();
             std::fs::write(
-                out.join(format!("hover-{width}x{height}.rgba")),
+                out.join(format!("{prefix}-{width}x{height}.rgba")),
                 app.read_pixels().unwrap(),
             )
             .unwrap();
@@ -440,7 +559,7 @@ fn gallery(state: &mut AppState, f: &mut Frame<'_>) {
     f.column()
         .flex(1.)
         .bg(p.bg_base)
-        .cross(Align::Center)
+        .items_center()
         .align(Align::Center)
         .gap(16.)
         .show(|f| {
@@ -461,7 +580,7 @@ fn gallery(state: &mut AppState, f: &mut Frame<'_>) {
                         f.column()
                             .width(132.)
                             .height(92.)
-                            .cross(Align::Center)
+                            .items_center()
                             .align(Align::Center)
                             .gap(12.)
                             .corner_radii(14.)
@@ -474,6 +593,115 @@ fn gallery(state: &mut AppState, f: &mut Frame<'_>) {
                 });
             }
         });
+}
+
+#[test]
+fn approval_history_and_current_mode_are_independent() {
+    use crate::state::reducer;
+    use nuo_protocol::{CommandRecord, CommandResult, RoundEvent};
+    let mut state = AppState {
+        connection: ConnectionState::Ready {
+            kind: ActiveBackendKind::LocalDaemon,
+            endpoint: "ipc".into(),
+        },
+        ..Default::default()
+    };
+    state.session.thread_id = Some("thread".into());
+    state.session.push_command(
+        CommandRecord::new("yolo", "").with_result(CommandResult::Ack {
+            title: "Auto-approve mode ON".into(),
+            detail: Some(vec!["Hard deny rules remain enforced".into()]),
+        }),
+    );
+    state.session.push_user_message("After the command".into());
+    state.session.unattended = true;
+    let state = std::cell::RefCell::new(state);
+    let mut app = HeadlessApp::new(
+        Config::new("Nuo").unwrap().size(960, 680),
+        HeadlessConfig::cpu(),
+        |f, input| {
+            let mut state = state.borrow_mut();
+            for action in build(&mut state, f, input) {
+                assert!(reducer::apply_action(&mut state, action).is_empty());
+            }
+        },
+    )
+    .unwrap();
+    app.step_frames(3, 1. / 60.).unwrap();
+    let receipt = app.find(A11yRole::None, "Show approval details").unwrap();
+    let prompt = app.find(A11yRole::None, "After the command").unwrap();
+    assert!(receipt.bounds.y < prompt.bounds.y);
+    app.click(A11yRole::None, "Show approval details").unwrap();
+    app.step_frames(2, 1. / 60.).unwrap();
+    assert!(
+        app.find(A11yRole::None, "Hard deny rules remain enforced")
+            .is_some()
+    );
+    app.click(A11yRole::None, "Auto-approve on").unwrap();
+    app.step_frames(2, 1. / 60.).unwrap();
+    assert!(
+        app.find(A11yRole::None, "Use /auto-approve off to restore prompts.")
+            .is_some()
+    );
+    state
+        .borrow_mut()
+        .session
+        .apply_round_event("thread", &RoundEvent::UnattendedChanged(false));
+    app.step_frames(2, 1. / 60.).unwrap();
+    assert!(app.find(A11yRole::None, "Auto-approve on").is_none());
+    assert!(
+        app.find(A11yRole::None, "Hard deny rules remain enforced")
+            .is_some()
+    );
+}
+
+#[test]
+fn target_search_takes_focus_and_enter_only_selects() {
+    let mut state = AppState {
+        connection: ConnectionState::Ready {
+            kind: ActiveBackendKind::LocalDaemon,
+            endpoint: "ipc".into(),
+        },
+        ..Default::default()
+    };
+    state.home_draft.set("Keep this draft");
+    let mut app = HeadlessApp::new(
+        Config::new("Nuo").unwrap().size(920, 640),
+        HeadlessConfig::cpu(),
+        |f, input| {
+            for action in build(&mut state, f, input) {
+                crate::state::reducer::apply_action(&mut state, action);
+            }
+        },
+    )
+    .unwrap();
+    app.step_frames(3, 1. / 60.).unwrap();
+    app.click(A11yRole::None, "Chat with Nuo").unwrap();
+    app.step_frames(2, 1. / 60.).unwrap();
+    let trigger = app.find(A11yRole::None, "Chat with Nuo").unwrap().bounds;
+    assert!(trigger.w < 160. && trigger.h <= 36., "{trigger:?}");
+    let search = app.find(A11yRole::TextField, "search").unwrap().bounds;
+    assert!((search.x - trigger.x).abs() < 20., "{search:?} {trigger:?}");
+    assert!(search.y >= trigger.y + trigger.h);
+    app.click(A11yRole::None, "Send").unwrap();
+    app.step_frames(2, 1. / 60.).unwrap();
+    assert!(app.find(A11yRole::TextField, "search").is_none());
+    app.click(A11yRole::None, "Chat with Nuo").unwrap();
+    app.step_frames(2, 1. / 60.).unwrap();
+    app.press_key(key::ESCAPE, 0).unwrap();
+    app.step_frames(2, 1. / 60.).unwrap();
+    assert!(app.find(A11yRole::TextField, "search").is_none());
+    app.click(A11yRole::None, "Chat with Nuo").unwrap();
+    app.step_frames(2, 1. / 60.).unwrap();
+    app.type_text("developer").unwrap();
+    app.step_frames(2, 1. / 60.).unwrap();
+    app.press_key(key::RETURN, 0).unwrap();
+    app.step_frames(2, 1. / 60.).unwrap();
+    drop(app);
+    assert!(state.target_picker.is_none());
+    assert_eq!(state.target_label(), "Developer");
+    assert_eq!(state.home_draft.as_str(), "Keep this draft");
+    assert!(state.opening_draft.is_none());
 }
 
 #[test]
@@ -533,8 +761,8 @@ fn exercise_commands(config: HeadlessConfig) {
     app.step_frames(2, 1. / 60.).unwrap();
     assert!(palette_open(&app));
     assert!(app.find(A11yRole::Button, "Open plugins").is_some());
-    // The scrim must receive the click, not the Extensions button behind it.
-    app.click(A11yRole::Button, "Extensions").unwrap();
+    // The scrim must receive the click, not the Marketplace button behind it.
+    app.click(A11yRole::Button, "Marketplace").unwrap();
     app.step_frames(2, 1. / 60.).unwrap();
     assert!(!palette_open(&app));
     assert!(app.find(A11yRole::None, "Desktop").is_none());
@@ -557,14 +785,74 @@ fn exercise_commands(config: HeadlessConfig) {
     }
     app.click(A11yRole::Button, "Commands").unwrap();
     app.step_frames(2, 1. / 60.).unwrap();
-    app.type_text("extensions").unwrap();
+    app.type_text("marketplace").unwrap();
     app.step_frames(2, 1. / 60.).unwrap();
-    assert!(
-        app.find(A11yRole::Button, "Extensions · Marketplace")
-            .is_some()
-    );
+    assert!(app.find(A11yRole::Button, "Browse marketplace").is_some());
     app.press_key(key::RETURN, 0).unwrap();
     app.step_frames(2, 1. / 60.).unwrap();
     assert!(!palette_open(&app));
     assert!(app.find(A11yRole::Button, "Manage").is_some());
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn agent_artwork_on_gpu() {
+    use crate::backend::catalog::artwork::{Artwork, EDGE};
+    use crate::state::{PluginSummary, UiEvent, conversation::Target, reducer};
+    let mut state = AppState {
+        managed: true,
+        connection: ConnectionState::Ready {
+            kind: ActiveBackendKind::LocalDaemon,
+            endpoint: "ipc".into(),
+        },
+        ..Default::default()
+    };
+    state.server_plugins.push(PluginSummary {
+        kind: nuo_protocol::PluginKind::Agent,
+        id: "review".into(),
+        name: "Reviewer".into(),
+        admission: nuo_protocol::PluginAdmission::Trusted,
+        version: None,
+        runtime: "data".into(),
+        description: None,
+        keywords: vec![],
+    });
+    state.choices.select(Target::Agent("review".into()));
+    let tile = [255, 0, 255, 255].repeat((EDGE * EDGE) as usize);
+    reducer::apply_event(
+        &mut state,
+        UiEvent::CachedArtwork(std::sync::Arc::new(Artwork {
+            catalog_sha256: "fixture".into(),
+            pixels: [("review".into(), tile)].into(),
+        })),
+    );
+    state.discover.leave();
+    let state = std::cell::RefCell::new(state);
+    let mut app = HeadlessApp::builder(
+        Config::new("Nuo").unwrap().size(960, 680),
+        HeadlessConfig::gpu(),
+    )
+    .on_start(|mut host| {
+        state.borrow_mut().listing_images.start(&mut host);
+        true
+    })
+    .on_stop(|_| state.borrow_mut().listing_images.stop())
+    .start(|f, input| {
+        build(&mut state.borrow_mut(), f, input);
+    })
+    .unwrap();
+    let count = |app: &HeadlessApp<'_>| {
+        app.read_pixels()
+            .unwrap()
+            .chunks_exact(4)
+            .filter(|px| px[0] > 240 && px[1] < 10 && px[2] > 240)
+            .count()
+    };
+    app.step_frames(3, 1. / 60.).unwrap();
+    // One 22px recipient tile, including its rounded corners.
+    let pixels = count(&app);
+    assert!((400..=22 * 22).contains(&pixels), "{pixels} icon pixels");
+    state.borrow_mut().managed = false;
+    app.step_frames(3, 1. / 60.).unwrap();
+    assert_eq!(count(&app), 0);
 }

@@ -1,10 +1,12 @@
-# Desktop extension catalog
+# Desktop marketplace
 
-Open **Extensions** in the sidebar or press Ctrl+Shift+X. On Home, choose **Browse extensions** beside the workspace picker. When the sidebar is hidden, the title bar has an Extensions button. Browsing preserves the current thread and draft.
+Open **Marketplace** in the sidebar or press Ctrl+Shift+X. On Home, choose **Browse packages** beside the workspace picker. When the sidebar is hidden, the title bar has a Marketplace button. Browsing preserves the current thread and draft.
 
 Search by name, ID, description, publisher or endpoint. Ctrl+F selects the search text. Narrow the results by category or choose **Installed** to see installed catalog packages. If a search has one available result, Enter opens it. Esc returns from review to the results. In the catalog, Esc clears the search first and returns to the workspace when the search is empty. The back arrow preserves your search and category for the next visit.
 
-On Linux x86-64, Desktop connects to [Nuo Hub](https://runnuo-hub.github.io/registry/) using the HTTPS origin and Ed25519 public key pinned in [online.rs](../../../src/backend/catalog/online.rs). Revision 3 includes 11 providers, 5 native tools, 3 agents, one workflow and 2 composite extensions. Choose **Refresh catalog** for a newer signed catalog. Desktop checks for a valid cached catalog first and allows six seconds for the initial network request. If the first request fails, it can use the reviewed offline bundle. After accepting a signed revision, Desktop requires a valid signed catalog even when offline.
+On Linux x86-64 the shared [marketplace client](https://github.com/runnuo/nuo-lib/tree/v0.0.3/crates/nuo-host/src/marketplace) checks Nuo Hub using a pinned HTTPS origin and Ed25519 key. The client requires a schema 3 index. Until a signed schema 3 release is published, use the pinned offline catalog with a fresh profile. A profile that has accepted an earlier signed catalog will require a compatible, signed refresh. Preserve its revision record.
+
+Desktop checks the signed cache first and allows six seconds for the initial network request. On first use an unavailable registry can fall back to the reviewed offline catalog. After accepting a signed revision the client requires a valid signed catalog even when offline.
 
 Use `./scripts/dev/build-and-install.sh --online-only` to install Desktop and its matching private plugin host without preparing any extension checkouts or offline packages. Finish the current turn before installing an extension. A successful installation in **Standalone** starts **Local plugins**, which has separate thread history and keeps your new thread draft. In Client mode, installing packages and configuring provider credentials require native owner IPC. WebSocket connections, including Socket fallback, allow catalog browsing and package details only.
 
@@ -12,13 +14,30 @@ Review the publisher, endpoint and permissions of each package before approval. 
 
 Installing, updating or approving a provider returns you to the same search results. **Installed** describes the package. Installation never creates an account or starts browser authorization. If you switched back to **Standalone**, select **Local plugins** to return to the private server.
 
-Desktop checks cached files against the signed length and SHA-256 on every use. Uncached files require a connection. A previously installed local build can have a different digest at the same version. Inspect it in **Extensions → Manage → Server** before replacing it. Desktop refuses to overwrite such a revision automatically.
+Desktop checks cached files against the signed length and SHA-256 on every use. Uncached files require a connection. A previously installed local build can have a different digest at the same version. Inspect it in **Marketplace → Manage → Server** before replacing it. Desktop refuses to overwrite such a revision automatically.
 
-**Extensions → Workflows** also lists composite extensions. Install their required tools separately in **Tools**. Installation stages the reviewed revision. Under **Manage**, use **Server** to activate members and **Workflows** to configure access and choose when to run them.
+**Marketplace → Skills** shows portable SKILL.md packages. Review the full instructions, file list, origin, digest and installation path. Desktop installs into the current local server profile. The CLI offers role, project and shared directories. To remove a managed skill, open it in Local plugins or native Client mode and confirm **Uninstall**. The server preserves local edits and refuses to replace unrelated folders.
+
+**Marketplace → Bundles** shows typed references to independent packages. Review every required package and its permissions. The resolver includes each dependency once. **Forget bundle** removes the receipt and keeps members in place. **Marketplace → Workflows** lists workflow revisions. Installation can include agents and their native dependencies. Configure a workflow separately to grant access or schedule runs.
+
+## Installation storage
+
+Desktop prepares all changed packages in private directories under its
+[application cache](../../adr/0009-plugin-staging.md). On Linux the default
+is `~/.cache/nuo-desktop`. A sandbox uses its own `cache` directory. If
+preparation fails, check the volume, quota and write permissions at the path
+shown in the review dialog. Retry after correcting the issue. Keep the signed
+catalog and approval records intact.
+
+For an installed tool missing from a new thread, check the server log for
+`tool plugin unavailable` or `tool plugin initialize failed`. Local plugins
+uses `data/runtime/nuo-server/cache` relative to the Desktop sandbox root,
+or `runtime/nuo-server/cache` under the Desktop data directory. This volume
+must allow execution. Open a fresh thread after resolving the problem.
 
 ## Connections
 
-Open **Connections** in the sidebar, choose **Settings → Providers → Manage connections**, or type `/connections` in a thread. The first connection screen offers installed providers. Choose **Add connection** to pick a provider, or **+** on a provider group to add another account. **Extensions → Installed → Add connection** opens the same form. Desktop verifies the approved package digest, authentication method and endpoint before sending credentials. Browser authorization starts only when you select **Sign in**.
+Open **Connections** in the sidebar, choose **Settings → Providers → Manage connections**, or type `/connections` in a thread. The first connection screen offers installed providers. Choose **Add connection** to pick a provider, or **+** on a provider group to add another account. **Marketplace → Installed → Add connection** opens the same form. Desktop verifies the approved package digest, authentication method and endpoint before sending credentials. Browser authorization starts only when you select **Sign in**.
 
 The connection name identifies an account on the active server. Names are unique across providers, ignoring ASCII case. Creating a connection never replaces an existing key. To rotate credentials, open the exact connection and choose **Change API key** or **Sign in again**. You can rename a connection without entering credentials again. Removal requires confirmation and leaves the extension installed. Model discovery can fail after the server saves a key. Return to the existing connection to correct it or refresh the catalogs.
 
@@ -26,19 +45,21 @@ Choose a model in connection details to set the default for new threads. Ctrl+M 
 
 ## Listing icons
 
-Each distribution can supply a static 128 × 128 `icon.png` in its own repository. Declare `icon = "icon.png"` in `metainfo.toml`. Follow the [extension icon contract](https://github.com/runnuo/nuo-lib/blob/main/docs/reference/extension-metadata.md#extension-icons) and the [Nuo Hub submission guide](https://github.com/runnuo-hub/hub#listing-icon) for image constraints and attribution. Artwork changes require a reviewed catalog revision. The installed package and Desktop executable can stay unchanged.
+Each package can own an icon in its signed file inventory. The Hub can also supply a reviewed listing image. Use a static 128 × 128 RGBA PNG within the Hub size limit. See the [publication guide](https://github.com/runnuo-hub/builder/blob/main/PUBLISHING.md).
 
 Desktop displays catalog entries immediately and fetches an optional `icons.pack` from the same registry in the background. It verifies the signature against the pinned catalog key and checks the exact catalog SHA-256 before using or caching images. Cached packs go through the same checks. A late response from an older catalog is ignored. No listing contacts the provider for artwork.
 
-If a pack is missing or invalid, category symbols remain available and installation still works. For an offline package, the [loader](../../../src/backend/catalog/artwork.rs) verifies the pinned manifest and its `icon = "icon.png"` declaration, then checks the file size, SHA-256 and image format. Only package images meeting the listing format are rendered. The [runtime texture cache](../../../src/ui/listing_images.rs) is separate from Desktop’s built-in workbench controls.
+If a pack is missing or invalid the client can still install packages. It verifies manifest and object digests before using an offline package icon. The UI falls back to a category symbol when artwork is unavailable.
 
 ## Build the offline bundle
 
-Use Python 3.11 or newer, a matching `nuo-server` binary and the 19 staged package directories named in [the builder](../../../scripts/build_catalog.py) under `../nuo-ext-*/dist/`. Run from the Desktop checkout.
+Use Python 3.11 or newer, a matching `nuo-server` binary and the 20 staged package directories named in [the builder](../../../scripts/build_catalog.py) under `../nuo-ext-*/dist/`. Run from the Desktop checkout. Include the reviewed skill from `../nuo-lib/examples/skills/release-review`. The [entry](../../../scripts/release-review.json) pins its metadata and object hash.
 
 ```sh
 python3 -B scripts/build_catalog.py --require-pin
-cargo test --locked --bin nuo-desktop backend::catalog -- --include-ignored
+export NUO_TEST_CATALOG_DIR="$PWD/target/discover"
+export NUO_TEST_CATALOG_SHA256="$(cat src/backend/catalog/bundled.sha256)"
+(cd ../nuo-lib && cargo test --locked -p nuo-host --features marketplace,image reviewed_bundle_stages -- --ignored)
 ```
 
 Pass `--server PATH` to override the workspace debug binary or the fallback on PATH. The builder checks a private copy of every package with `nuo-server plugin check` using a disposable home. It writes `target/discover/catalog.json` and content-addressed `objects/`. Ship both in `$PREFIX/share/nuo-desktop/discover/` alongside `$PREFIX/bin/nuo-desktop`. The development fallback is `target/discover`.
@@ -50,9 +71,9 @@ The [compiled pin](../../../src/backend/catalog/bundled.sha256) binds the review
 Build the matching server from its checkout to apply its own local dependency pins. Use a disposable profile for a first-run check. Reuse that same directory to confirm that the selected model survives a restart.
 
 ```sh
-(cd ../nuo-server && cargo build --locked --bin nuo-server)
+(cd ../nuo-server-local && cargo build --locked --bin nuo-server)
 python3 -B scripts/build_catalog.py --require-pin
-cargo test --locked --bin nuo-desktop -- backend::catalog backend::companion backend::discover --include-ignored --skip signed_https_release --test-threads=1
+cargo test --locked --bin nuo-desktop -- backend::companion backend::discover --include-ignored --skip signed_https_release --skip portable_skill_and_workflow_bundle --test-threads=1
 profile=$(mktemp -d)
 cargo run --locked -- --sandbox-dir "$profile"
 # Verify the installed layout using just the two debug binaries above.
@@ -60,24 +81,24 @@ PREFIX="$profile/install" ./scripts/dev/build-and-install.sh --debug --no-build 
 "$profile/install/bin/nuo-desktop" --sandbox-dir "$profile"
 ```
 
-The integration tests exercise the real package host, a loopback model endpoint and a simulated login peer. They require no vendor credentials. For a manual check, type an unsent draft on Home, then choose **Browse extensions → Providers**. Search for `commandcode-goat` and press Enter. Verify the endpoint and permissions, then approve installation. Check that the filtered list shows **Installed** and **Add connection** without asking for credentials. Return to Home and verify that your draft is intact. Reopen **Extensions → Installed**, choose **Add connection**, and dismiss the form without entering a key. Open **Connections** and select **Command Code GOAT** directly. Confirm the name is editable and the key field is empty. Confirm that the provider remains installed. Repeat with a browser provider and check that no login link appears until you choose **Sign in**. For developer tools, choose **Extensions → Scenarios → Development** and examine all five packages before approval.
+The integration tests exercise the real package host, a loopback model endpoint and a simulated login peer. They require no vendor credentials. For a manual check, type an unsent draft on Home, then choose **Browse packages → Providers**. Search for `commandcode-goat` and press Enter. Verify the endpoint and permissions, then approve installation. Check that the filtered list shows **Installed** and **Add connection** without asking for credentials. Return to Home and verify that your draft is intact. Reopen **Marketplace → Installed**, choose **Add connection**, and dismiss the form without entering a key. Open **Connections** and select **Command Code GOAT** directly. Confirm the name is editable and the key field is empty. Confirm that the provider remains installed. Repeat with a browser provider and check that no login link appears until you choose **Sign in**. For developer tools, choose **Marketplace → Scenarios → Development** and check the four packages for a clean installation of Software Developer 0.0.2 (agent, Filesystem, Shell and Web). The legacy `code-query` extension was retired in Nuo Hub revision 4; older signed revisions remain verifiable through their retained content-addressed objects, and an agent update leaves existing tool installations intact.
 
 On Linux, `./scripts/dev/build-and-install.sh --with-plugins` packages the private host at `$PREFIX/libexec/nuo-desktop/nuo-server`. The host uses the Desktop data directory, a separate workspace and native IPC. The window owns its lifetime. An existing server remains independent. Uninstalling the binaries leaves the private profile and credentials intact.
 
-Desktop stages and checks every package before installing the first one. Each install and approval is a separate operation on the server. If later operations fail, reopen **Extensions → Installed** to inspect which packages succeeded. Conflicting revisions, revoked approvals and distribution-owned packages require review in **Extensions → Manage → Server**.
+Desktop checks changed downloads before installing the first package. Each native change compares the previous state under the lifecycle lock. If a later package fails, completed dependencies remain installed. Refresh and review the remaining steps before retrying.
 
 ## Check the public release
 
 After reviewing the release, run the following test with its revision number. It verifies the signed listing images, downloads and installs all packages into a disposable profile, checks each installed revision, confirms the connection list is still empty, and restarts the private host to verify persistence. The test requires internet access and the matching debug server. It never submits provider credentials.
 
 ```sh
-NUO_TEST_PUBLIC_REGISTRY=3 cargo test --locked --bin nuo-desktop \
+NUO_TEST_PUBLIC_REGISTRY=5 cargo test --locked --bin nuo-desktop \
   signed_https_release_installs_into_an_empty_profile -- --ignored --nocapture --test-threads=1
 ```
 
 ## Configure a distribution
 
-The [registry repository](https://github.com/runnuo-hub/registry) contains the release procedure for schema 2. To build an offline distribution, set `NUO_CATALOG_URL=disabled` at compile time and leave `NUO_CATALOG_PUBLIC_KEY` unset. To use a private registry, compile Desktop with both `NUO_CATALOG_URL` (the HTTPS directory ending in `/` for this OS and CPU) and `NUO_CATALOG_PUBLIC_KEY` (32 raw Ed25519 public-key bytes in lowercase hex). Keep the signing key outside the workspace and publication directory. For a schema 1 private release, use OpenSSL 3 and the reviewed offline inputs.
+The [registry repository](https://github.com/runnuo-hub/registry) documents review and signing for schema 3. Keep signing keys outside the source tree and distribution directory. For a private registry compile with both `NUO_CATALOG_URL` and `NUO_CATALOG_PUBLIC_KEY`. Set the URL to the HTTPS directory for the target ending in a slash. Encode the 32 public key bytes in lowercase hex. For offline builds use `NUO_CATALOG_URL=disabled` without the key.
 
 ```sh
 python3 -B scripts/build_catalog.py --out target/catalog-release \

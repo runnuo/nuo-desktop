@@ -1,0 +1,27 @@
+{
+  "dependencies": [],
+  "description": "Review a release candidate for compatibility, verification and rollback readiness.",
+  "digest": "e1a5fc97c4517e2e4684358df213a9a1416126752d6b5b0f9dc59ebaae1a27c3",
+  "endpoint": "",
+  "exports": [],
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "281dd8678bc592d14ecb9cc2beadb46d4047910d368b66783761adafe05f398e",
+      "size": 760
+    }
+  ],
+  "id": "release-review",
+  "kind": "skill",
+  "name": "release-review",
+  "permissions": [],
+  "provides": {
+    "skills": [
+      "release-review"
+    ]
+  },
+  "publisher": "Runnuo",
+  "static_key": false,
+  "target": "any",
+  "version": "1.0.0"
+}

@@ -5,7 +5,6 @@ use optics_app::ui::{Align, Color, Frame, Style};
 
 use crate::state::settings::InspectorTab;
 use crate::state::{ActiveBackendKind, AppState, ConnectionState, PluginTab, UserAction};
-use crate::ui::hints::Hint;
 use crate::ui::layout::{metric, text};
 use crate::ui::theme::{self, Palette};
 
@@ -21,7 +20,7 @@ pub fn build(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserActi
     f.push_id("inspector");
     f.column()
         .width(width)
-        .cross(Align::Stretch)
+        .items_stretch()
         .gap(12.0)
         .padding_xy(12.0, 8.0)
         .bg(p.bg_deep)
@@ -36,8 +35,8 @@ pub fn build(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserActi
                 if f.icon_action("inspector_open_plugins", icons.plug)
                     .subtle()
                     .size(26.0, 26.0)
+                    .tooltip("Manage plugins")
                     .show()
-                    .hint(&state.hints, "Manage plugins")
                     .clicked
                 {
                     actions.push(UserAction::TogglePluginsDrawer);
@@ -45,8 +44,8 @@ pub fn build(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserActi
                 if f.icon_action("inspector_close", icons.close)
                     .subtle()
                     .size(26.0, 26.0)
+                    .tooltip("Close inspector")
                     .show()
-                    .hint(&state.hints, "Close inspector")
                     .clicked
                 {
                     actions.push(UserAction::ToggleInspector);
@@ -66,6 +65,7 @@ pub fn build(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserActi
                         let (resp, ()) = f
                             .row()
                             .id_label(tab_id(tab.label()), tab.label())
+                            .tooltip(if compact { tab.label() } else { "" })
                             .height(30.)
                             .flex(1.)
                             .align(Align::Center)
@@ -100,9 +100,6 @@ pub fn build(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserActi
                                     .color(if active { p.text } else { p.muted })
                                     .show();
                             });
-                        if compact {
-                            resp.hint(&state.hints, tab.label());
-                        }
                         if resp.clicked {
                             actions.push(UserAction::SelectInspectorTab(tab));
                         }
@@ -113,12 +110,12 @@ pub fn build(state: &mut AppState, f: &mut Frame<'_>, actions: &mut Vec<UserActi
                 let content_width = width - 24.;
                 f.column()
                     .width(content_width)
-                    .cross(Align::Stretch)
+                    .items_stretch()
                     .gap(8.0)
                     .show(|f| match current_tab {
                         InspectorTab::Todos => {
                             f.column()
-                                .cross(Align::Stretch)
+                                .items_stretch()
                                 .gap(12.)
                                 .padding(12.)
                                 .corner_radii(13.)
@@ -178,8 +175,8 @@ fn render_todos(
             .size(24., 24.)
             .subtle()
             .height(24.0)
+            .tooltip("Expand or collapse tasks above the composer")
             .show()
-            .hint(&state.hints, "Expand or collapse tasks above the composer")
             .clicked
         {
             actions.push(UserAction::ToggleTodos);
@@ -194,7 +191,7 @@ fn render_todos(
             TodoStatus::Cancelled => ("–", p.faint),
             TodoStatus::Pending => ("○", p.faint),
         };
-        f.row().cross(Align::Start).gap(8.0).show(|f| {
+        f.row().items_start().gap(8.0).show(|f| {
             f.text(glyph).size(text::SMALL).color(color).show();
             f.text(&item.content)
                 .max_width(width - 24.0)
@@ -270,7 +267,7 @@ fn render_queue(
     }
     for (idx, item) in items.iter().enumerate() {
         f.push_id_int(idx as i64);
-        f.row().cross(Align::Start).gap(6.0).show(|f| {
+        f.row().items_start().gap(6.0).show(|f| {
             f.text(&format!("{}.", idx + 1))
                 .size(text::MICRO)
                 .color(p.faint)
@@ -288,8 +285,8 @@ fn render_queue(
             if f.icon_action("inspector_queue_remove", icons.close)
                 .subtle()
                 .size(20.0, 20.0)
+                .tooltip("Remove")
                 .show()
-                .hint(&state.hints, "Remove")
                 .clicked
             {
                 actions.push(UserAction::RemoveQueued(item.id.clone()));
@@ -401,7 +398,7 @@ fn render_thread(
         ),
     ];
     for (key, value) in info {
-        f.row().cross(Align::Start).gap(8.0).show(|f| {
+        f.row().items_start().gap(8.0).show(|f| {
             f.text(key)
                 .size(text::SMALL)
                 .color(p.faint)
@@ -418,7 +415,7 @@ fn render_thread(
     }
     if let Some(thread_id) = session_thread {
         f.spacer(8.);
-        f.column().cross(Align::Stretch).gap(6.0).show(|f| {
+        f.column().items_stretch().gap(6.0).show(|f| {
             f.text("Rename thread")
                 .size(text::UI)
                 .weight(530.0)
@@ -488,8 +485,10 @@ fn results(
             &session.tool_display,
             session.workspace_root.as_deref(),
             super::view_renderer::ViewContext {
+                text_scale: state.text_scale,
                 state: &session.ui_view_state,
                 plugins: &state.desktop_plugins,
+                stage: &state.view_stage,
             },
             state.icons,
             actions,
@@ -508,7 +507,6 @@ fn render_plugins(
     let local = &state.desktop_plugins;
     let errors = local.diagnostics.len() + local.extensions.diagnostics.len();
     let daemon = state.active_kind() == Some(ActiveBackendKind::LocalDaemon);
-    let remote = state.active_kind() == Some(ActiveBackendKind::Remote);
     for (tab, icon, title, summary) in [
         (
             PluginTab::Desktop,
@@ -522,16 +520,8 @@ fn render_plugins(
             "Server",
             format!("{} plugins", state.server_plugins.len()),
         ),
-        (
-            PluginTab::Workflows,
-            icons.branch,
-            "Workflows",
-            format!("{} schedules", state.bindings.len()),
-        ),
     ] {
-        if (tab == PluginTab::Server && !daemon)
-            || (tab == PluginTab::Workflows && !(daemon || remote))
-        {
+        if tab == PluginTab::Server && !daemon {
             continue;
         }
         let (row, ()) = f
@@ -550,7 +540,7 @@ fn render_plugins(
             .show(|f| {
                 f.push_style(Style::new().with_fg(p.accent));
                 f.icon(icon, 18.);
-                f.column().flex(1.).cross(Align::Stretch).gap(3.).show(|f| {
+                f.column().flex(1.).items_stretch().gap(3.).show(|f| {
                     f.text(title)
                         .size(text::UI)
                         .weight(580.)
@@ -574,8 +564,7 @@ fn render_plugins(
             actions.push(UserAction::OpenPluginTab(tab));
         }
     }
-    if !remote
-        && !daemon
+    if !daemon
         && f.action("Run mode and servers")
             .icon(icons.plug)
             .subtle()

@@ -1,10 +1,9 @@
 //! The extension catalog is a workbench destination. Review and authorization
 //! stay in the same modal flow as provider setup from the composer.
 use super::{
-    hints::Hint,
     icons::IconSet,
-    layout::{LayoutMetrics, text},
-    overlays::field_style,
+    layout::text,
+    pages,
     theme::{self, Palette},
 };
 use crate::state::{
@@ -15,12 +14,14 @@ use crate::state::{
 };
 use optics_app::ui::{Align, Color, Frame, IconId, Insets, Style};
 
-const CATEGORIES: [Filter; 7] = [
+const CATEGORIES: [Filter; 9] = [
     Filter::All,
     Filter::Providers,
     Filter::Tools,
     Filter::Agents,
     Filter::Workflows,
+    Filter::Skills,
+    Filter::Bundles,
     Filter::Scenarios,
     Filter::Installed,
 ];
@@ -32,6 +33,8 @@ fn category(filter: Filter) -> &'static str {
         Filter::Tools => "Tools",
         Filter::Agents => "Agents",
         Filter::Workflows => "Workflows",
+        Filter::Skills => "Skills",
+        Filter::Bundles => "Bundles",
         Filter::Scenarios => "Scenarios",
         Filter::Installed => "Installed",
     }
@@ -70,37 +73,14 @@ pub(super) fn build(
     state: &mut AppState,
     f: &mut Frame<'_>,
     actions: &mut Vec<UserAction>,
-    m: &LayoutMetrics,
+    width: f32,
 ) {
     let p = theme::palette(f);
-    let padding = if m.main_w < 680. { 16. } else { 36. };
-    let width = (m.main_w - 2. * padding - 2.).clamp(180., 1080.);
     let available = width / state.text_scale.max(1.);
-    f.push_id("marketplace");
-    f.row()
-        .flex(1.)
-        .align(Align::Center)
-        .cross(Align::Stretch)
-        .show(|f| {
-            f.column()
-                .width(width)
-                .cross(Align::Stretch)
-                .padding(Insets::trbl(
-                    if m.window_h < 600. { 4. } else { 15. },
-                    0.,
-                    12.,
-                    0.,
-                ))
-                .gap(if m.window_h < 600. { 8. } else { 14. })
-                .show(|f| {
-                    heading(state, f, actions, &p, available);
-                    let submitted = search(state, f, actions, &p);
-                    categories(state, f, actions, &p, width);
-                    results(state, f, actions, &p, available, submitted);
-                    status(state, f, &p);
-                });
-        });
-    f.pop_id();
+    let submitted = pages::search(state, f, actions, available < 390.);
+    categories(state, f, actions, &p, width);
+    results(state, f, actions, &p, available, submitted);
+    status(state, f, &p);
 }
 
 fn results(
@@ -113,7 +93,7 @@ fn results(
 ) {
     let d = &state.discover;
     if d.items.is_empty() && d.busy {
-        message(f, p, state.icons.extensions, "Loading extensions…");
+        message(f, p, state.icons.extensions, "Loading packages…");
         return;
     }
     let query = d.query.as_str().trim().to_lowercase();
@@ -133,7 +113,7 @@ fn results(
     }
     f.scroll_area("catalog").flex(1.).show(|f| {
         f.column()
-            .cross(Align::Stretch)
+            .items_stretch()
             .gap(14.)
             .padding(Insets::trbl(4., 6., 20., 0.))
             .show(|f| {
@@ -157,7 +137,7 @@ fn results(
                 }
                 let label = match d.filter {
                     _ if !query.is_empty() => "Search results",
-                    Filter::All => "All extensions",
+                    Filter::All => "All packages",
                     Filter::Installed => "Installed from this catalog",
                     other => category(other),
                 };
@@ -213,109 +193,6 @@ pub(super) fn glyph(f: &mut Frame<'_>, icon: IconId, size: f32, color: Color) {
     f.push_style(Style::new().with_fg(color));
     f.icon(icon, size);
     f.pop_style();
-}
-
-fn heading(
-    state: &AppState,
-    f: &mut Frame<'_>,
-    actions: &mut Vec<UserAction>,
-    p: &Palette,
-    space: f32,
-) {
-    f.row().items_center().gap(8.).show(|f| {
-        if f.icon_action("marketplace_back", state.icons.chevron_left)
-            .subtle()
-            .size(32., 32.)
-            .show()
-            .hint(&state.hints, "Back to workspace (Esc)")
-            .clicked
-        {
-            actions.push(UserAction::Discover(Action::Close));
-        }
-        f.text("Extensions")
-            .size(if space < 390. { 19. } else { 25. })
-            .weight(640.)
-            .color(p.text)
-            .flex(1.)
-            .ellipsis()
-            .show();
-        let manage = if space < 335. {
-            f.icon_action("manage_plugins", state.icons.settings)
-                .size(32., 32.)
-                .subtle()
-                .show()
-        } else {
-            f.action("Manage")
-                .icon(state.icons.settings)
-                .height(32.)
-                .show()
-        };
-        if manage
-            .hint(&state.hints, "Manage desktop and server plugins")
-            .clicked
-        {
-            actions.push(UserAction::TogglePluginsDrawer);
-        }
-    });
-}
-
-fn search(
-    state: &mut AppState,
-    f: &mut Frame<'_>,
-    actions: &mut Vec<UserAction>,
-    p: &Palette,
-) -> bool {
-    let modal = state.modal_open();
-    let d = &mut state.discover;
-    let (changed, submitted) = f.row().items_center().gap(6.).show_flat(|f| {
-        let focus = !modal && std::mem::take(&mut d.focus_search);
-        if focus {
-            f.focus("discover_search");
-        }
-        let response = f
-            .field("discover_search", &mut d.query)
-            .leading(state.icons.search, 17.)
-            .placeholder("Search extensions…")
-            .style(field_style(p).with_bg(p.layer1))
-            .height(40.)
-            .flex(1.)
-            .show();
-        if focus {
-            f.textedit_set_selection("discover_search", 0, d.query.as_str().len() as u32);
-        }
-        let clear = !d.query.as_str().is_empty()
-            && f.icon_action("clear_search", state.icons.close)
-                .subtle()
-                .size(30., 30.)
-                .show()
-                .hint(&state.hints, "Clear search")
-                .clicked;
-        if clear {
-            d.query.set("");
-            d.focus_search = true;
-        }
-        let refresh = if d.error.is_some() && !d.modal() {
-            f.action("Retry")
-                .icon(state.icons.refresh)
-                .height(34.)
-                .disabled(d.busy)
-                .show()
-        } else {
-            f.icon_action("refresh_catalog", state.icons.refresh)
-                .subtle()
-                .size(34., 34.)
-                .disabled(d.busy)
-                .show()
-        };
-        if refresh.hint(&state.hints, "Refresh catalog").clicked {
-            actions.push(UserAction::Discover(Action::Refresh));
-        }
-        (clear || response.changed, response.submitted)
-    });
-    if changed {
-        f.scroll_to("catalog", 0., 0.);
-    }
-    submitted
 }
 
 fn categories(
@@ -421,7 +298,7 @@ fn scenarios(
                     )
                     .show(|f| {
                         badge(f, state, p, item, if space >= 860. { 50. } else { 40. });
-                        f.column().flex(1.).cross(Align::Stretch).gap(4.).show(|f| {
+                        f.column().flex(1.).items_stretch().gap(4.).show(|f| {
                             f.text(&item.name)
                                 .size(text::UI)
                                 .weight(600.)
@@ -494,6 +371,8 @@ fn listing(
         Filter::Providers => "Provider",
         Filter::Tools => "Tool",
         Filter::Agents => "Agent",
+        Filter::Skills => "Skill",
+        Filter::Bundles => "Bundle",
         Filter::Scenarios => "Scenario",
         _ => "Workflow",
     };
@@ -545,7 +424,7 @@ fn listing(
             if space >= 290. {
                 badge(f, state, p, item, if compact { 32. } else { 44. });
             }
-            f.column().flex(1.).gap(3.).cross(Align::Stretch).show(|f| {
+            f.column().flex(1.).gap(3.).items_stretch().show(|f| {
                 f.text(&item.name)
                     .size(text::H3)
                     .weight(590.)
@@ -586,7 +465,7 @@ fn message(f: &mut Frame<'_>, p: &Palette, icon: IconId, content: &str) {
     f.column()
         .flex(1.)
         .align(Align::Center)
-        .cross(Align::Center)
+        .items_center()
         .gap(12.)
         .show(|f| {
             glyph(f, icon, 32., p.icon_muted);
@@ -601,12 +480,12 @@ fn message(f: &mut Frame<'_>, p: &Palette, icon: IconId, content: &str) {
 fn empty(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction>, p: &Palette) {
     let d = &state.discover;
     let label = if d.filter == Filter::Installed && d.query.as_str().trim().is_empty() {
-        "No installed extensions in this catalog"
+        "No installed packages in this catalog"
     } else {
-        "No matching extensions"
+        "No matching packages"
     };
     f.column()
-        .cross(Align::Center)
+        .items_center()
         .gap(14.)
         .padding_xy(0., 26.)
         .show(|f| {
@@ -616,7 +495,7 @@ fn empty(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction>, p: 
                 .color(p.muted)
                 .wrap(true)
                 .show();
-            if f.action("Show all extensions").height(34.).show().clicked {
+            if f.action("Show all packages").height(34.).show().clicked {
                 actions.push(UserAction::Discover(Action::Open(Filter::All)));
             }
         });

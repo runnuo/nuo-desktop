@@ -10,7 +10,7 @@ use crate::ui::{
     marketplace::{auth_method, glyph},
     theme,
 };
-use optics_app::ui::{Align, FontFamily, Frame, Insets};
+use optics_app::ui::{FontFamily, Frame, Insets};
 
 pub(super) fn show(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAction>, width: f32) {
     let d = &state.discover;
@@ -21,7 +21,7 @@ pub(super) fn show(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAc
     if let Some(item) = selected.filter(|_| multi) {
         f.row().items_center().gap(12.).show(|f| {
             badge(f, state, &p, item, 44.);
-            f.column().flex(1.).gap(3.).cross(Align::Stretch).show(|f| {
+            f.column().flex(1.).gap(3.).items_stretch().show(|f| {
                 f.text(&item.name)
                     .size(text::H2)
                     .weight(620.)
@@ -36,21 +36,21 @@ pub(super) fn show(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAc
                 .show();
         });
     }
-    if selected.is_some_and(|i| i.filter == Filter::Workflows) {
+    if selected.is_some_and(|i| matches!(i.filter, Filter::Workflows | Filter::Bundles)) {
         detail(
             f,
-            "Installation grants no permissions and runs no workflows.",
+            "Workflows stay inactive. Native dependencies require approval.",
         );
     }
     f.scroll_area("review").flex(1.).show(|f| {
         f.column()
-            .cross(Align::Stretch)
+            .items_stretch()
             .gap(16.)
             .padding(Insets::trbl(4., 8., 4., 0.))
             .show(|f| {
                 for (index, item) in d.review.iter().enumerate() {
                     f.push_id(&item.id);
-                    f.column().cross(Align::Stretch).gap(14.).show(|f| {
+                    f.column().items_stretch().gap(14.).show(|f| {
                         let w = width - 12.;
                         if item.filter == Filter::Providers {
                             if item.installed {
@@ -70,13 +70,29 @@ pub(super) fn show(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAc
                                 state,
                                 item,
                                 w,
-                                if dependency { "Required tool" } else { "" },
+                                if dependency { "Required package" } else { "" },
                             );
                             if !item.description.is_empty() {
                                 detail(f, &item.description);
                             }
                         }
                         permissions(f, icons, item, w, state.text_scale);
+                        if !item.exports.is_empty() {
+                            detail(f, &format!("Operations · {}", item.exports.join(", ")));
+                        }
+                        if !item.files.is_empty() {
+                            detail(f, &format!("Files · {}", item.files.join(", ")));
+                        }
+                        if let Some(skill) = d
+                            .preview
+                            .as_ref()
+                            .and_then(|plan| plan.items.get(index))
+                            .and_then(|item| item.skill.as_ref())
+                        {
+                            detail(f, &format!("Install in {}", skill.path));
+                            detail(f, "Skill instructions");
+                            detail(f, &skill.instructions);
+                        }
                         f.row().items_center().gap(8.).show(|f| {
                             let open = d.expanded_package == Some(index);
                             if f.action("Package details")
@@ -105,7 +121,16 @@ pub(super) fn show(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAc
     let color = if blocked { p.warning } else { p.muted };
     f.row().items_center().gap(9.).show(|f| {
         glyph(f, icons.client, 16., color);
-        f.text(scope(state))
+        let scope_label = if d.confirm_removal {
+            if selected.is_some_and(|i| i.filter == Filter::Bundles) {
+                "Forget this receipt and keep all members?"
+            } else {
+                "Remove this skill and its managed files?"
+            }
+        } else {
+            scope(state)
+        };
+        f.text(scope_label)
             .size(text::SMALL)
             .flex(1.)
             .wrap(true)
@@ -115,13 +140,38 @@ pub(super) fn show(state: &AppState, f: &mut Frame<'_>, actions: &mut Vec<UserAc
     f.row().items_center().gap(8.).show(|f| {
         back(f, actions);
         flex_spacer(f);
-        if f.action(review_label(selected, &d.review))
-            .icon(icons.shield)
-            .disabled(blocked || d.review.is_empty() || selected.is_none())
-            .primary()
-            .height(36.)
-            .show()
-            .clicked
+        if let Some(old) = d.removable().filter(|_| !state.is_local()) {
+            let bundle = old.kind == nuo_protocol::PackageKind::Bundle;
+            let label = match (bundle, d.confirm_removal) {
+                (true, false) => "Forget bundle",
+                (true, true) => "Confirm forget",
+                (false, false) => "Uninstall",
+                (false, true) => "Confirm uninstall",
+            };
+            if f.action(label).disabled(blocked).height(36.).show().clicked {
+                actions.push(UserAction::Discover(Action::RemovePackage));
+            }
+            if d.confirm_removal
+                || d.preview.as_ref().is_some_and(|plan| {
+                    plan.items
+                        .iter()
+                        .all(|item| item.change == crate::state::discover::Change::Keep)
+                })
+            {
+                return;
+            }
+        }
+        if f.action(if d.needs_preview() {
+            "Preview"
+        } else {
+            review_label(selected, &d.review)
+        })
+        .icon(icons.shield)
+        .disabled(blocked || d.review.is_empty() || selected.is_none())
+        .primary()
+        .height(36.)
+        .show()
+        .clicked
         {
             actions.push(UserAction::Discover(Action::ConfirmReview));
         }
@@ -142,7 +192,7 @@ fn header(f: &mut Frame<'_>, state: &AppState, item: &DiscoverItem, width: f32, 
     f.row().items_center().gap(14.).show(|f| {
         let size = if width < 470. { 44. } else { 56. };
         badge(f, state, &p, item, size);
-        f.column().flex(1.).cross(Align::Stretch).gap(4.).show(|f| {
+        f.column().flex(1.).items_stretch().gap(4.).show(|f| {
             f.text(&item.name)
                 .size(19.)
                 .weight(640.)
@@ -171,14 +221,14 @@ fn permissions(f: &mut Frame<'_>, icons: IconSet, item: &DiscoverItem, width: f3
     } else {
         "Requested permissions"
     };
-    f.column().cross(Align::Stretch).gap(8.).show(|f| {
+    f.column().items_stretch().gap(8.).show(|f| {
         f.text(heading)
             .size(text::UI)
             .weight(600.)
             .color(p.text)
             .show();
         f.column()
-            .cross(Align::Stretch)
+            .items_stretch()
             .gap(12.)
             .padding(14.)
             .bg(p.bg_base)
@@ -224,7 +274,7 @@ fn permissions(f: &mut Frame<'_>, icons: IconSet, item: &DiscoverItem, width: f3
                                 .wrap(true)
                                 .show();
                         } else if width < 425. * scale {
-                            f.column().flex(1.).cross(Align::Stretch).gap(2.).show(|f| {
+                            f.column().flex(1.).items_stretch().gap(2.).show(|f| {
                                 f.text(label).size(text::UI).color(p.text).wrap(true).show();
                                 detail(f, value);
                             });
@@ -258,7 +308,7 @@ fn details(
 ) {
     let p = theme::palette(f);
     f.column()
-        .cross(Align::Stretch)
+        .items_stretch()
         .gap(6.)
         .padding(12.)
         .bg(p.bg_base)

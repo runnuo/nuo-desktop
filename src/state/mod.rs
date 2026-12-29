@@ -1,6 +1,8 @@
 //! Pure, IO-free application state for `nuo-desktop` (`[INV-DESK-03]`).
 
+pub(crate) mod capabilities;
 pub(crate) mod computer_use;
+pub(crate) mod conversation;
 pub(crate) mod discover;
 pub(crate) mod folders;
 pub mod reducer;
@@ -28,6 +30,7 @@ pub use session_view::{
     ChatMessage, ChatRole, PendingPermission, PendingQuestion, ToolCard, ToolCardStatus,
 };
 pub use session_view::{SessionView, ThreadItem};
+const COMPOSER_CAPACITY: usize = 16 * 1024;
 
 /// Explicit startup / connection mode selected by CLI flags or the user.
 #[derive(Clone, PartialEq, Eq)]
@@ -194,7 +197,6 @@ impl PluginSummary {
 pub enum PluginTab {
     Desktop,
     Server,
-    Workflows,
 }
 
 /// Events emitted by the background Tokio runtime to the `optics` main thread.
@@ -205,7 +207,8 @@ pub enum UiEvent {
         prompt: discover::LoginPrompt,
     },
     ManagedStarted,
-    PluginDefault(Option<(String, String)>),
+    PluginConnections(discover::ConnectionList),
+    CachedArtwork(std::sync::Arc<crate::backend::catalog::artwork::Artwork>),
     Discover(Box<discover::Reply>),
     ConnectionArtwork(
         uuid::Uuid,
@@ -251,9 +254,14 @@ pub enum UiEvent {
     PermissionsCleared {
         thread_id: String,
     },
-    McpServers {
+    Capabilities {
         thread_id: String,
-        servers: Vec<nuo_protocol::McpServerInfo>,
+        snapshot: capabilities::Inventory,
+    },
+    SkillPreview {
+        thread_id: String,
+        id: uuid::Uuid,
+        preview: Option<nuo_protocol::SkillPreview>,
     },
     ProviderPickerLoaded(ProviderPickerSnapshot),
     LocalProviderConfigured,
@@ -279,6 +287,11 @@ pub enum UiEvent {
     },
     ClipboardCopied(String),
     StatusUpdated(String),
+    SlashFailed {
+        thread_id: String,
+        text: String,
+        error: String,
+    },
     BackendError(String),
 }
 
@@ -293,9 +306,11 @@ pub enum ShellCommand {
     OpenModelPicker,
     OpenConnection,
     OpenProviderConnections,
+    OpenWorkflows,
     OpenExtensions,
     OpenPlugins,
     OpenMcp,
+    OpenSkills,
     ToggleFind,
     CopyTranscript,
     ExportTranscript,
@@ -320,8 +335,10 @@ impl ShellCommand {
             Self::OpenModelPicker => "Switch model".to_string(),
             Self::OpenConnection => "Run mode and servers".to_string(),
             Self::OpenProviderConnections => "Connections".to_string(),
-            Self::OpenExtensions => "Extensions · Marketplace".to_string(),
+            Self::OpenWorkflows => "Workflows".to_string(),
+            Self::OpenExtensions => "Browse marketplace".to_string(),
             Self::OpenPlugins => "Open plugins".to_string(),
+            Self::OpenSkills => "Skills".to_string(),
             Self::OpenMcp => "MCP servers".to_string(),
             Self::ToggleFind => "Find in transcript".to_string(),
             Self::CopyTranscript => "Copy transcript".to_string(),
@@ -426,9 +443,7 @@ pub enum UserAction {
     SendPrompt(String),
     InspectCapture(computer_use::Side),
     DismissCaptures,
-    McpServers {
-        reconnect: Option<String>,
-    },
+    Capability(capabilities::CapabilityAction),
     InterruptRound,
     ResolvePermission {
         thread_id: String,
@@ -441,7 +456,11 @@ pub enum UserAction {
         multi_select: bool,
     },
     SubmitQuestion,
-    SelectRole(Option<String>),
+    SelectTarget(conversation::Target),
+    SaveGroup(nuo_protocol::RoomConfig),
+    DeleteGroup(String),
+    Invite(String),
+    MentionMember(String),
     SwitchModel {
         provider: String,
         model: String,
@@ -452,6 +471,7 @@ pub enum UserAction {
     RefreshProviderModels,
     SubmitStdin(String),
     CancelStdin,
+    ToggleCommandDetails(usize),
     ToggleReasoning {
         msg_idx: Option<usize>,
     },
@@ -466,6 +486,11 @@ pub enum UserAction {
     SelectUiTab {
         key: String,
         index: usize,
+    },
+    RetryUiScope(String),
+    ReportUiRenderIssue {
+        scope: String,
+        reason: String,
     },
     CopyText(String),
     CopyTranscript,
@@ -587,9 +612,14 @@ pub enum BackendCmd {
         thread_id: String,
         text: String,
     },
-    McpServers {
+    Capability {
         thread_id: String,
-        reconnect: Option<String>,
+        action: capabilities::CapabilityAction,
+    },
+    PreviewSkill {
+        thread_id: String,
+        name: String,
+        id: uuid::Uuid,
     },
     CompleteComposer {
         thread_id: Option<String>,
@@ -786,12 +816,6 @@ impl Default for FindState {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct SessionTarget {
-    workspace: PathBuf,
-    role: Option<String>,
-}
-
 enum DraftSource {
     Home,
     Session(String),
@@ -800,7 +824,8 @@ enum DraftSource {
 /// Only the matching subscription may transfer the draft.
 pub struct OpeningDraft {
     id: uuid::Uuid,
-    target: SessionTarget,
+    workspace: PathBuf,
+    room: Option<nuo_protocol::RoomConfig>,
     source: DraftSource,
 }
 
@@ -840,6 +865,7 @@ pub struct AppState {
     pub discover: discover::Discover,
     pub managed: bool,
     pub plugin_model: Option<(String, String)>,
+    pub plugin_model_names: std::collections::HashMap<(String, String), String>,
     pub connection: ConnectionState,
     pub workspace_path: PathBuf,
     /// Server paths belong only to this connection, never the desktop config.
@@ -861,7 +887,10 @@ pub struct AppState {
     pub opening_draft: Option<OpeningDraft>,
     pub server_workspace_buf: TextBuf,
     pub stdin_reply_buf: TextBuf,
-    pub selected_role: Option<String>,
+    pub choices: conversation::Choices,
+    pub target_picker: Option<conversation::Picker>,
+    pub saved_choices: std::collections::BTreeMap<String, conversation::Choices>,
+    pub choice_scope: Option<&'static str>,
     pub show_model_picker: bool,
     pub local_picker: Option<ProviderPickerSnapshot>,
     pub local_provider: LocalProviderForm,
@@ -917,7 +946,6 @@ pub struct AppState {
     pub model_search_buf: TextBuf,
     pub plugin_search_buf: TextBuf,
     pub toasts: ToastQueue,
-    pub(crate) hints: crate::ui::hints::Hints,
     /// Client-side follow-up queue used by the monolithic local backend (the
     /// Wire backends own their queue server-side and push `QueueUpdated`).
     pub local_queue: Vec<QueuedMessage>,
@@ -935,6 +963,7 @@ pub struct AppState {
     pub icons: crate::ui::icons::IconSet,
     pub(crate) listing_images: crate::ui::listing_images::ListingImages,
     pub(crate) capture_textures: crate::ui::capture_texture::CaptureTextures,
+    pub(crate) view_stage: crate::ui::stage::ViewStage,
 }
 
 impl Default for AppState {
@@ -974,17 +1003,6 @@ impl AppState {
             .unwrap_or_else(|| self.default_workspace().display().to_string())
     }
 
-    /// A thread being selected also has an empty transcript until its snapshot arrives.
-    pub fn blank_workspace(&self) -> Option<&std::path::Path> {
-        let target = self.session.blank_target.as_ref()?;
-        (target.role == self.selected_role
-            && self.session.transcript_empty()
-            && self.session.round_counter == 0
-            && self.session.activity.is_none()
-            && self.is_idle())
-        .then_some(target.workspace.as_path())
-    }
-
     pub fn local_model(&self) -> Option<&str> {
         self.local_picker
             .as_ref()?
@@ -997,6 +1015,7 @@ impl AppState {
     pub fn is_idle(&self) -> bool {
         self.active_kind().is_some()
             && self.opening_draft.is_none()
+            && self.session.pending_room.is_none()
             && !self.session.is_streaming
             && self.effective_queue().0.is_empty()
             && self.session.pending_permission.is_none()
@@ -1011,8 +1030,9 @@ impl AppState {
                 .computer
                 .as_ref()
                 .is_some_and(|c| c.detail.is_some())
-            || self.session.mcp_panel.is_some()
+            || self.session.capabilities.is_some()
             || self.discover.modal()
+            || self.target_picker.is_some()
             || self.show_model_picker
             || self.settings_open
             || self.show_connection_panel
@@ -1039,12 +1059,23 @@ impl AppState {
         config: DesktopConfig,
     ) -> Self {
         let mut config = config.sanitized();
+        let choice_scope = conversation::scope(initial_mode);
+        if let Some(role) = config.default_role.take() {
+            let key = if config.managed { "managed" } else { "socket" };
+            config
+                .conversations
+                .entry(key.into())
+                .or_default()
+                .select(conversation::Target::Agent(role));
+        }
+        let choices = choice_scope
+            .and_then(|key| config.conversations.remove(key))
+            .unwrap_or_default();
         // A command-line mode override must never subscribe to another
         // profile's tabs or start a thread with an unavailable agent.
         if config.managed != (*initial_mode == StartupMode::Managed) {
             config.open_tabs.clear();
             config.active_thread = None;
-            config.default_role = None;
         }
         let (initial_url, initial_token) = match initial_mode {
             StartupMode::Remote { url, token } => (url.as_str(), token.as_deref().unwrap_or("")),
@@ -1092,17 +1123,21 @@ impl AppState {
             sidebar: Default::default(),
             prefer_inspector: false,
             rails_compete: false,
-            composer_buf: TextBuf::new(16 * 1024, ""),
+            composer_buf: TextBuf::new(COMPOSER_CAPACITY, ""),
             home_draft: TextBuf::new(16 * 1024, ""),
             opening_draft: None,
             server_workspace_buf: TextBuf::new(4096, ""),
             focus_draft: false,
             stdin_reply_buf: TextBuf::new(512, ""),
-            selected_role: config.default_role.clone(),
+            choices,
+            choice_scope,
+            saved_choices: config.conversations,
+            target_picker: None,
             show_model_picker: false,
             managed: *initial_mode == StartupMode::Managed,
             discover: Default::default(),
             plugin_model: None,
+            plugin_model_names: Default::default(),
             local_picker: None,
             local_provider: Default::default(),
             desktop_plugins: Default::default(),
@@ -1156,7 +1191,6 @@ impl AppState {
             model_search_buf: TextBuf::new(128, ""),
             plugin_search_buf: TextBuf::new(128, ""),
             toasts: ToastQueue::new(),
-            hints: Default::default(),
             local_queue: Vec::new(),
             local_queue_paused: false,
             next_completion_request: 1,
@@ -1167,6 +1201,7 @@ impl AppState {
             icons: crate::ui::icons::IconSet::default(),
             listing_images: Default::default(),
             capture_textures: Default::default(),
+            view_stage: Default::default(),
         }
     }
 
@@ -1196,7 +1231,14 @@ impl AppState {
                 .active_entry()
                 .map(|entry| entry.thread_id.clone())
                 .or_else(|| self.session.thread_id.clone()),
-            default_role: self.selected_role.clone(),
+            default_role: None,
+            conversations: {
+                let mut saved = self.saved_choices.clone();
+                if let Some(key) = self.choice_scope {
+                    saved.insert(key.into(), self.choices.clone());
+                }
+                saved
+            },
             workspace_path: Some(self.workspace_path.display().to_string()),
         }
         .sanitized()

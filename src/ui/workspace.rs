@@ -5,8 +5,7 @@ use super::{
     project_name, theme,
 };
 use crate::state::{ActiveBackendKind, AppState, UserAction};
-use crate::ui::hints::Hint;
-use optics_app::ui::{Align, Frame, LayoutOpts, PlaceOpts, Style};
+use optics_app::ui::{Align, Frame, LayoutOpts, PlaceOpts, Response, Style};
 
 pub(super) fn picker(
     state: &mut AppState,
@@ -26,9 +25,23 @@ pub(super) fn picker(
     } else {
         project_name(&current)
     };
-    let width = (f.measure_text(label, text::SMALL * state.text_scale).width + 70.)
-        .min((m.dock_w * 0.72).min(m.dock_w - reserved).max(70.));
-    let trigger = f.row().items_center().show_flat(|f| {
+    let mode = match (state.session.unattended, state.session.confinement) {
+        (true, Some(false)) => "Auto-approve · Unconfined",
+        (true, _) => "Auto-approve on",
+        (false, Some(false)) => "Unconfined",
+        _ => "",
+    };
+    let mode_width = if mode.is_empty() {
+        0.
+    } else {
+        f.measure_text(mode, text::SMALL * state.text_scale).width + 42.
+    };
+    let width = (f.measure_text(label, text::SMALL * state.text_scale).width + 70.).min(
+        (m.dock_w * 0.72)
+            .min(m.dock_w - reserved - mode_width)
+            .max(70.),
+    );
+    let (trigger, status) = f.row().items_center().show_flat(|f| {
         let (button, ()) = f
             .row()
             .id_label("choose_workspace", "Change workspace")
@@ -58,23 +71,38 @@ pub(super) fn picker(
                 }
                 f.pop_style();
             });
-        // Keep exceptional execution modes visible without a persistent header.
-        if state.session.unattended || state.session.confinement == Some(false) {
+        let status = if mode.is_empty() {
+            None
+        } else {
             super::flex_spacer(f);
-            let mode = match (state.session.unattended, state.session.confinement) {
-                (true, Some(false)) => "Unattended · Unconfined",
-                (true, _) => "Unattended",
-                _ => "Unconfined",
-            };
-            f.text(mode)
-                .size(text::SMALL)
-                .color(p.warning)
-                .ellipsis()
-                .max_width(m.dock_w - width - 8.)
-                .show();
-        }
-        button
+            Some(
+                f.row()
+                    .id_label("execution_mode", mode)
+                    .items_center()
+                    .gap(5.)
+                    .padding_xy(7., 0.)
+                    .height(28.)
+                    .corner_radii(7.)
+                    .style(
+                        Style::new()
+                            .with_bg_hover(p.hover)
+                            .with_bg_pressed(p.pressed),
+                    )
+                    .show(|f| {
+                        f.text(mode)
+                            .size(text::SMALL)
+                            .color(p.warning)
+                            .ellipsis()
+                            .max_width((m.dock_w - width - reserved - 36.).max(1.))
+                            .show();
+                        f.icon(icons.up, 12.);
+                    })
+                    .0,
+            )
+        };
+        (button, status)
     });
+    execution_details(state, f, m, status);
     if !enabled || state.modal_open() {
         if f.place_is_open(MENU) {
             f.place_close(MENU);
@@ -132,6 +160,7 @@ pub(super) fn picker(
                 f.measure_text(path, text::UI * state.text_scale).width > opts.layout.width - 57.;
             let id = format!("workspace_{path}");
             let row = f.row().id_label(&id, path);
+            let row = if clipped { row.tooltip(path) } else { row };
             let (row, ()) = row
                 .items_center()
                 .height(32.)
@@ -165,9 +194,6 @@ pub(super) fn picker(
                         .show();
                     f.pop_style();
                 });
-            if clipped {
-                row.hint(&state.hints, path);
-            }
             if row.clicked {
                 next = Some(path.to_owned());
             }
@@ -187,8 +213,8 @@ pub(super) fn picker(
                     .icon_action("apply_path", icons.arrow_right)
                     .size(32., 32.)
                     .disabled(path.trim().is_empty())
-                    .show()
-                    .hint(&state.hints, "Use server folder");
+                    .tooltip("Use server folder")
+                    .show();
                 if (field.submitted || apply.clicked) && !path.trim().is_empty() {
                     next = Some(path.trim().to_owned());
                 }
@@ -215,5 +241,52 @@ pub(super) fn picker(
                 UserAction::SetWorkspace(path)
             });
         }
+    }
+}
+
+/// Read-only posture details remain available while an agent is working.
+fn execution_details(
+    state: &AppState,
+    f: &mut Frame<'_>,
+    m: &LayoutMetrics,
+    status: Option<Response>,
+) {
+    let p = theme::palette(f);
+    const DETAILS: &str = "execution_mode_details";
+    if let Some(status) = status
+        && !state.modal_open()
+    {
+        if status.clicked {
+            f.place_toggle(DETAILS);
+        }
+        if f.place_is_open(DETAILS) {
+            let mut opts = PlaceOpts::anchored(status.rect);
+            opts.anchor_align = Align::End;
+            let panel_width = m.dock_w.min(360.);
+            opts.layout = LayoutOpts {
+                width: panel_width,
+                padding: 14.0.into(),
+                gap: 8.,
+                bg: p.dialog_fill,
+                corner_radii: 12.0.into(),
+                shadow: p.overlay_shadow,
+                cross: Align::Stretch,
+                ..Default::default()
+            };
+            f.place(DETAILS, &opts, |f| {
+                let mut note = |message: &str| {
+                    f.text(message).size(text::SMALL).color(p.text).max_width(panel_width - 28.).wrap(true).show();
+                };
+                if state.session.unattended {
+                    note("Tool permissions and confirmable commands are approved without prompting. Hard deny rules still apply. These approvals do not update the allowlist.");
+                    note("Use /auto-approve off to restore prompts.");
+                }
+                if state.session.confinement == Some(false) {
+                    note("Workspace confinement is off. Tools may access files outside the workspace.");
+                }
+            });
+        }
+    } else if f.place_is_open(DETAILS) {
+        f.place_close(DETAILS);
     }
 }

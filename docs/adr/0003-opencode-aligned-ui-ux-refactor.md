@@ -48,12 +48,16 @@ compact 28px rows, and a unified composer card with anchored suggestions.
    nav/action rows, compact filter, pinned + project-grouped 28px session rows,
    hover-revealed pin/delete actions, and a compact footer. No global status bar.
 4. **Session page**:
-   Header is a 44px breadcrumb rail inside the dock width. Timeline content is
-   centered at `content_w`; user prompts are right-aligned `layer-2` bubbles
-   with tightened outer corners; assistant replies are flat full-width prose
-   with a faint model/copy footer; reasoning and tool calls are compact 24/28px
-   trigger rows with inset detail panels instead of bordered cards; streaming
-   shows a restrained `Working` row.
+   Center the [transcript](../dev/screenshots/transcript.png) at `content_w`.
+   Place copy actions beside right-aligned user bubbles and in assistant
+   headers. Keep the selected model in the composer because the current
+   session selection cannot establish which model produced an older reply.
+   Use tinted monospace for inline code and preserve list indentation.
+   Keep [command receipts](0010-command-timeline.md) in chronological order.
+   Approval receipts expand to show the original details. The composer
+   shows the current execution mode. Reasoning and tool calls use
+   compact trigger rows with inset details. Streaming shows a restrained
+   `Working` row.
 5. **Composer dock**:
    A single rounded 10px card on `composer_fill` with a borderless multiline
    editor and an inside 40px toolbar (attach, model chip, role cycle, Stop +

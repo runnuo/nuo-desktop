@@ -1,9 +1,8 @@
 //! Named connections belong to the active server. A provider can have several.
 use super::{
-    hints::Hint,
-    layout::{LayoutMetrics, text},
+    layout::text,
     marketplace::{category_badge, glyph},
-    overlays::field_style,
+    pages::{self, icon_button},
     theme::{self, Palette},
 };
 use crate::state::{
@@ -11,117 +10,29 @@ use crate::state::{
     discover::{ConnectionInfo, DiscoverAction as Action, DiscoverFilter as Filter},
 };
 use nuo_protocol::{PluginAdmission, PluginKind};
-use optics_app::ui::{Align, Frame, IconId, Insets, Response, Style};
+use optics_app::ui::{Align, Frame, Insets, Style};
 use std::collections::BTreeMap;
 
 pub(super) fn build(
     state: &mut AppState,
     f: &mut Frame<'_>,
     actions: &mut Vec<UserAction>,
-    m: &LayoutMetrics,
+    width: f32,
 ) {
     let p = theme::palette(f);
-    let width = (m.main_w - if m.main_w < 680. { 34. } else { 74. }).clamp(180., 940.);
+    if state.active_kind() != Some(ActiveBackendKind::LocalDaemon) {
+        mode_help(state, f, actions, &p, width);
+        return;
+    }
     let compact = width / state.text_scale.max(1.) < 390.;
-    let local_server = state.active_kind() == Some(ActiveBackendKind::LocalDaemon);
-    f.push_id("connections");
-    f.row()
-        .flex(1.)
-        .align(Align::Center)
-        .cross(Align::Stretch)
-        .show(|f| {
-            f.column()
-                .width(width)
-                .cross(Align::Stretch)
-                .padding(Insets::trbl(
-                    if m.window_h < 600. { 4. } else { 15. },
-                    0.,
-                    12.,
-                    0.,
-                ))
-                .gap(if m.window_h < 600. { 8. } else { 14. })
-                .show(|f| {
-                    heading(state, f, actions, &p, compact, local_server);
-                    if !local_server {
-                        mode_help(state, f, actions, &p, width);
-                        return;
-                    }
-                    let submitted = search(state, f, actions, &p, compact);
-                    f.scroll_area("accounts").flex(1.).show(|f| {
-                        f.column()
-                            .cross(Align::Stretch)
-                            .gap(if compact { 14. } else { 20. })
-                            .padding(Insets::trbl(4., 6., 8., 0.))
-                            .show(|f| list(state, f, actions, &p, submitted));
-                    });
-                });
-        });
-    f.pop_id();
-}
-
-fn heading(
-    state: &AppState,
-    f: &mut Frame<'_>,
-    actions: &mut Vec<UserAction>,
-    p: &Palette,
-    compact: bool,
-    local_server: bool,
-) {
-    f.row().items_center().gap(8.).show(|f| {
-        if icon_button(f, "Back to workspace", state.icons.chevron_left, p, false)
-            .hint(&state.hints, "Back to workspace (Esc)")
-            .clicked
-        {
-            actions.push(UserAction::Discover(Action::Close));
-        }
-        f.text("Connections")
-            .size(if compact { 19. } else { 25. })
-            .weight(640.)
-            .color(p.text)
-            .flex(1.)
-            .ellipsis()
-            .show();
-        if local_server {
-            let add = f
-                .action("Add connection")
-                .primary()
-                .height(35.)
-                .disabled(state.discover.busy || state.discover.connections.is_none());
-            let add = if compact {
-                add
-            } else {
-                add.icon(state.icons.plus)
-            };
-            if add.show().clicked {
-                actions.push(UserAction::Discover(Action::AddConnection));
-            }
-        }
+    let submitted = pages::search(state, f, actions, compact);
+    f.scroll_area("accounts").flex(1.).show(|f| {
+        f.column()
+            .items_stretch()
+            .gap(if compact { 14. } else { 20. })
+            .padding(Insets::trbl(4., 6., 8., 0.))
+            .show(|f| list(state, f, actions, &p, submitted));
     });
-}
-
-// Use a labelled row so icon-only controls have accessible names.
-pub(super) fn icon_button(
-    f: &mut Frame<'_>,
-    name: &str,
-    icon: IconId,
-    p: &Palette,
-    disabled: bool,
-) -> Response {
-    f.row()
-        .id_label(name, name)
-        .width(34.)
-        .height(34.)
-        .items_center()
-        .align(Align::Center)
-        .corner_radii(9.)
-        .disabled(disabled)
-        .style(
-            Style::new()
-                .with_bg_hover(p.hover)
-                .with_bg_pressed(p.pressed),
-        )
-        .show(|f| glyph(f, icon, 17., p.icon_muted))
-        .0
 }
 
 fn browse(f: &mut Frame<'_>, actions: &mut Vec<UserAction>) {
@@ -146,7 +57,7 @@ fn mode_help(
     f.column()
         .flex(1.)
         .align(Align::Center)
-        .cross(Align::Center)
+        .items_center()
         .gap(16.)
         .show(|f| {
             glyph(f, state.icons.plug, 36., p.icon_muted);
@@ -166,66 +77,6 @@ fn mode_help(
                 }
             });
         });
-}
-
-fn search(
-    state: &mut AppState,
-    f: &mut Frame<'_>,
-    actions: &mut Vec<UserAction>,
-    p: &Palette,
-    compact: bool,
-) -> bool {
-    let modal = state.modal_open();
-    let d = &mut state.discover;
-    f.row().items_center().gap(6.).show_flat(|f| {
-        let focus = !modal && std::mem::take(&mut d.focus_search);
-        if focus {
-            f.focus("connection_search");
-        }
-        let field = f
-            .field("connection_search", &mut d.connection_query)
-            .leading(state.icons.search, 17.)
-            .placeholder(if compact {
-                "Search connections…"
-            } else {
-                "Search connections, providers or models…"
-            })
-            .style(field_style(p).with_bg(p.layer1))
-            .height(40.)
-            .flex(1.)
-            .show();
-        if focus {
-            f.textedit_set_selection(
-                "connection_search",
-                0,
-                d.connection_query.as_str().len() as u32,
-            );
-        }
-        let clear = !d.connection_query.as_str().is_empty()
-            && icon_button(f, "Clear search", state.icons.close, p, false)
-                .hint(&state.hints, "Clear search")
-                .clicked;
-        if clear {
-            d.connection_query.set("");
-            d.focus_search = true;
-        }
-        if clear || field.changed {
-            f.scroll_to("accounts", 0., 0.);
-        }
-        let refresh = if d.error.is_some() && !d.modal() {
-            f.action("Retry")
-                .icon(state.icons.refresh)
-                .height(34.)
-                .disabled(d.busy)
-                .show()
-        } else {
-            icon_button(f, "Refresh connections", state.icons.refresh, p, d.busy)
-        };
-        if refresh.hint(&state.hints, "Refresh connections").clicked {
-            actions.push(UserAction::Discover(Action::Refresh));
-        }
-        field.submitted && !modal && !clear && !d.busy
-    })
 }
 
 fn list(
@@ -294,7 +145,7 @@ fn list(
                 PluginAdmission::Trusted | PluginAdmission::NotRequired
             )
         });
-        f.column().cross(Align::Stretch).gap(8.).show(|f| {
+        f.column().items_stretch().gap(8.).show(|f| {
             if provider_header(
                 state,
                 f,
@@ -307,7 +158,7 @@ fn list(
                 actions.push(UserAction::Discover(Action::ChooseProvider(id.to_owned())));
             }
             f.column()
-                .cross(Align::Stretch)
+                .items_stretch()
                 .padding(4.)
                 .gap(2.)
                 .corner_radii(14.)
@@ -330,7 +181,7 @@ fn list(
     }
     if count == 0 && !d.busy && d.error.is_none() {
         f.column()
-            .cross(Align::Center)
+            .items_center()
             .gap(12.)
             .padding_xy(0., 28.)
             .show(|f| {
@@ -363,7 +214,7 @@ fn first_connection(
         .peekable();
     if providers.peek().is_none() {
         f.column()
-            .cross(Align::Center)
+            .items_center()
             .gap(12.)
             .padding_xy(0., 28.)
             .show(|f| {
@@ -373,17 +224,19 @@ fn first_connection(
                     .weight(600.)
                     .color(p.text)
                     .show();
-                f.text("Install or approve a provider in Extensions to add your first connection.")
-                    .size(text::UI)
-                    .color(p.muted)
-                    .align(Align::Center)
-                    .wrap(true)
-                    .show();
+                f.text(
+                    "Install or approve a provider in Marketplace to add your first connection.",
+                )
+                .size(text::UI)
+                .color(p.muted)
+                .align(Align::Center)
+                .wrap(true)
+                .show();
                 browse(f, actions);
             });
         return;
     }
-    f.column().cross(Align::Stretch).gap(10.).show(|f| {
+    f.column().items_stretch().gap(10.).show(|f| {
         f.text("Choose a provider for your first connection")
             .size(text::H2)
             .weight(610.)
@@ -475,9 +328,7 @@ fn provider_header(
         }
         let label = format!("Add another {name} connection");
         f.push_id(id);
-        let clicked = icon_button(f, &label, state.icons.plus, p, state.discover.busy)
-            .hint(&state.hints, &label)
-            .clicked;
+        let clicked = icon_button(f, &label, state.icons.plus, p, state.discover.busy).clicked;
         f.pop_id();
         clicked
     })
@@ -516,6 +367,7 @@ fn account(
     let (button, ()) = f
         .row()
         .id_label("account", &row.name)
+        .tooltip("Choose a model or manage this connection")
         .items_center()
         .gap(12.)
         .padding_xy(12., if state.text_scale > 1.2 { 8. } else { 11. })
@@ -527,7 +379,7 @@ fn account(
                 .with_bg_pressed(p.pressed),
         )
         .show(|f| {
-            f.column().flex(1.).cross(Align::Stretch).gap(4.).show(|f| {
+            f.column().flex(1.).items_stretch().gap(4.).show(|f| {
                 f.text(&row.name)
                     .size(text::H3)
                     .weight(590.)
@@ -540,7 +392,7 @@ fn account(
                     .ellipsis()
                     .show();
             });
-            f.column().cross(Align::End).gap(4.).show(|f| {
+            f.column().items_end().gap(4.).show(|f| {
                 if default {
                     f.text("Default")
                         .size(text::SMALL)
@@ -553,9 +405,7 @@ fn account(
             glyph(f, state.icons.right, 15., p.icon_muted);
         });
     f.pop_id();
-    button
-        .hint(&state.hints, "Choose a model or manage this connection")
-        .clicked
+    button.clicked
 }
 
 #[cfg(test)]

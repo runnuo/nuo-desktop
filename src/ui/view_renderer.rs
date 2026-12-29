@@ -7,17 +7,23 @@
 
 mod diff;
 
+use std::time::Instant;
+
 use nuo_ui_view::{
-    ShellStream, ShellTermination, StackDirection, UiIntent, UiKeyValue, UiListItem, UiNode,
-    UiTone, UiTreeNode, UiView,
+    ShellStream, ShellTermination, StackDirection, UiCanvasOp, UiIntent, UiKeyValue, UiListItem,
+    UiNode, UiTone, UiTreeNode, UiView,
 };
-use optics_app::ui::{Align, Color, FontFamily, Frame, Style};
+use optics_app::ui::{Color, FontFamily, Frame, Style};
 
 use crate::platform::plugins::{DesktopPlugins, ListIntent, Tabs};
 use crate::state::UserAction;
-use crate::state::session_view::{UiViewState, supported_view};
+use crate::state::session_view::UiViewState;
 use crate::ui::layout::{metric, text};
-use crate::ui::markdown::render_markdown;
+use crate::ui::markdown::render_markdown_cached;
+use crate::ui::stage::cache::Hash128;
+use crate::ui::stage::canvas::{CanvasPalette, fit_stage_size, render_labels};
+use crate::ui::stage::telemetry::FrameTelemetry;
+use crate::ui::stage::{CanvasStageState, TextureState, ViewStage};
 use crate::ui::theme::{self, Palette};
 
 fn badge_tone(tone: UiTone) -> u32 {
@@ -45,12 +51,31 @@ fn state_key(scope: &str, node_id: &str) -> String {
     format!("{scope}::{node_id}")
 }
 
-/// Per-session widget state and per-process presentation choices have
-/// separate lifetimes. A reconnect can discard only the former.
+/// Per-session widget state, per-process presentation choices, and the isolated
+/// rendering stage have separate lifetimes.
 #[derive(Clone, Copy)]
 pub struct ViewContext<'a> {
+    pub text_scale: f32,
     pub state: &'a UiViewState,
     pub plugins: &'a DesktopPlugins,
+    pub(crate) stage: &'a ViewStage,
+}
+
+fn memo_version(view_hash: u128, ctx: ViewContext<'_>, width: f32) -> u64 {
+    let mut h = Hash128::new();
+    h.write_bytes(&view_hash.to_le_bytes());
+    h.write_u64(ctx.state.revision());
+    h.write_u64(ctx.stage.asset_generation());
+    h.write_u8(ctx.plugins.tabs() as u8);
+    h.write_u8(ctx.plugins.diff() as u8);
+    h.write_u8(ctx.plugins.list_intent() as u8);
+    h.write_u64(ctx.plugins.extensions.active().len() as u64);
+    for contract in ctx.plugins.extensions.active() {
+        h.write_str(contract);
+    }
+    h.write_u32(width.round().max(1.0) as u32);
+    let full = h.finish();
+    (full as u64) ^ ((full >> 64) as u64)
 }
 
 pub fn render(
@@ -62,42 +87,136 @@ pub fn render(
     actions: &mut Vec<UserAction>,
 ) {
     f.push_id("ui_view");
-    if !supported_view(view) {
+    f.push_id(scope);
+    if let Some(reason) = ctx.stage.tripped_reason(scope) {
+        render_isolated_fallback(f, scope, view, &reason, width, actions);
+        f.pop_id();
+        f.pop_id();
+        return;
+    }
+
+    let view_hash = ctx.stage.view_hash(view);
+    let meta = ctx.stage.view_meta(view_hash, view);
+    if !meta.supported {
         let fallback = nuo_ui_view::bounded_fallback(view, nuo_ui_view::UI_VIEW_DEGRADED_BYTES);
         let color = theme::palette(f).text;
         f.text(fallback)
+            .max_width(width)
             .size(text::SMALL)
             .color(color)
             .wrap(true)
             .show();
         f.pop_id();
+        f.pop_id();
         return;
     }
-    if view
-        .link_list_contract()
-        .is_some_and(|contract| ctx.plugins.extensions.active().contains(contract))
-        && let UiNode::List {
-            id,
-            items,
-            caption,
-            truncated,
-        } = &view.root
-    {
-        f.push_id(id);
-        render_list(
-            f,
-            items,
-            caption.as_deref(),
-            *truncated,
-            ctx.plugins.list_intent(),
-            true,
-            actions,
-        );
-        f.pop_id();
+
+    let before = FrameTelemetry::sample(f);
+    let start = Instant::now();
+    let version = memo_version(view_hash, ctx, width);
+
+    let mut render_body = |f: &mut Frame<'_>| {
+        if view
+            .link_list_contract()
+            .is_some_and(|contract| ctx.plugins.extensions.active().contains(contract))
+            && let UiNode::List {
+                id,
+                items,
+                caption,
+                truncated,
+            } = &view.root
+        {
+            f.push_id(id);
+            render_list(
+                f,
+                items,
+                caption.as_deref(),
+                *truncated,
+                ctx.plugins.list_intent(),
+                true,
+                actions,
+            );
+            f.pop_id();
+        } else {
+            render_node(f, scope, &view.root, ctx, width, actions);
+        }
+    };
+
+    // Optics memo capture currently checks `optics_gfx_{image,display_list}_retain(...) != OPTICS_GFX_OK`
+    // against pointer-returning functions (`libs/ui/src/core/memo.c`), flagging `OPTICS_UI_OVERFLOW_MEMORY`
+    // on subtrees containing `Image` or `DisplayList` draw commands. Memoize pure widget subtrees directly;
+    // media/canvas views rely on `Frame::viewport` revision damage, `optics_ui_image` O(1) quads, and `PreparedCache`.
+    if meta.has_external_media {
+        render_body(f);
     } else {
-        render_node(f, scope, &view.root, ctx, width, actions);
+        f.memo("ui_view_body", version, render_body);
     }
+
+    let after = FrameTelemetry::sample(f);
+    ctx.stage
+        .record_scope_metrics(scope, before, after, start.elapsed());
     f.pop_id();
+    f.pop_id();
+}
+
+fn render_isolated_fallback(
+    f: &mut Frame<'_>,
+    scope: &str,
+    view: &UiView,
+    reason: &str,
+    width: f32,
+    actions: &mut Vec<UserAction>,
+) {
+    let p = theme::palette(f);
+    let fallback = nuo_ui_view::bounded_fallback(view, nuo_ui_view::UI_VIEW_DEGRADED_BYTES);
+    f.column()
+        .items_stretch()
+        .gap(6.0)
+        .padding(10.0)
+        .bg(p.layer1)
+        .border(p.warning)
+        .border_width(1.0)
+        .corner_radii(metric::RADIUS_LG)
+        .show(|f| {
+            f.row().items_center().gap(8.0).show(|f| {
+                f.badge("Degraded", 4, false);
+                f.text(reason)
+                    .size(text::SMALL)
+                    .color(p.warning)
+                    .wrap(true)
+                    .flex(1.0)
+                    .show();
+                if f.action("Report to AI")
+                    .id("report_isolated_scope")
+                    .subtle()
+                    .height(22.0)
+                    .show()
+                    .clicked
+                {
+                    actions.push(UserAction::ReportUiRenderIssue {
+                        scope: scope.to_string(),
+                        reason: reason.to_string(),
+                    });
+                }
+                if f.action("Retry")
+                    .id("retry_isolated_scope")
+                    .subtle()
+                    .height(22.0)
+                    .show()
+                    .clicked
+                {
+                    actions.push(UserAction::RetryUiScope(scope.to_string()));
+                }
+            });
+            if !fallback.is_empty() {
+                f.text(fallback)
+                    .max_width((width - 20.0).max(1.0))
+                    .size(text::SMALL)
+                    .color(p.text)
+                    .wrap(true)
+                    .show();
+            }
+        });
 }
 
 fn render_node(
@@ -129,7 +248,7 @@ fn render_node(
                     });
                 }
                 StackDirection::Column => {
-                    f.column().cross(Align::Stretch).gap(6.0).show(|f| {
+                    f.column().items_stretch().gap(6.0).show(|f| {
                         for (idx, child) in children.iter().enumerate() {
                             f.push_id_int(idx as i64);
                             render_node(f, scope, child, ctx, width, actions);
@@ -156,7 +275,7 @@ fn render_node(
                 true
             };
             f.column()
-                .cross(Align::Stretch)
+                .items_stretch()
                 .gap(4.0)
                 .padding_xy(2.0, 2.0)
                 .show(|f| {
@@ -219,7 +338,7 @@ fn render_node(
         UiNode::Tabs { id, tabs } => {
             f.push_id(id);
             let key = state_key(scope, id);
-            f.column().cross(Align::Stretch).gap(6.0).show(|f| {
+            f.column().items_stretch().gap(6.0).show(|f| {
                 if ctx.plugins.tabs() == Tabs::Stacked {
                     for (idx, tab) in tabs.iter().enumerate() {
                         f.push_id_int(idx as i64);
@@ -288,7 +407,7 @@ fn render_node(
         }
         UiNode::Markdown { id, content } => {
             f.push_id(id);
-            render_markdown(f, content, width, actions);
+            render_markdown_cached(f, content, width, ctx.text_scale, ctx.stage, actions);
             f.pop_id();
         }
         UiNode::Badge { id, label, tone } => {
@@ -310,7 +429,7 @@ fn render_node(
         } => {
             f.push_id(id);
             f.column()
-                .cross(Align::Stretch)
+                .items_stretch()
                 .gap(4.0)
                 .bg(p.code_bg)
                 .border(p.border_muted)
@@ -343,7 +462,7 @@ fn render_node(
                             actions.push(UserAction::CopyText(content.clone()));
                         }
                     });
-                    let formatted = format_numbered_lines(content, *start_line);
+                    let formatted = ctx.stage.numbered_code(content, *start_line);
                     f.text(&formatted)
                         .size(text::CODE)
                         .family(FontFamily::Mono)
@@ -355,7 +474,7 @@ fn render_node(
         }
         UiNode::Diff { id, .. } => {
             f.push_id(id);
-            diff::render(f, &p, node, ctx.plugins.diff(), width);
+            diff::render(f, &p, node, ctx.plugins.diff(), width, ctx.stage);
             f.pop_id();
         }
         UiNode::Terminal {
@@ -369,7 +488,7 @@ fn render_node(
         } => {
             f.push_id(id);
             f.column()
-                .cross(Align::Stretch)
+                .items_stretch()
                 .gap(4.0)
                 .bg(p.code_bg)
                 .border(p.border_muted)
@@ -452,7 +571,7 @@ fn render_node(
             truncated,
         } => {
             f.push_id(id);
-            f.column().cross(Align::Stretch).gap(3.0).show(|f| {
+            f.column().items_stretch().gap(3.0).show(|f| {
                 if let Some(cap) = caption {
                     f.text(cap)
                         .size(text::SMALL)
@@ -500,10 +619,20 @@ fn render_node(
             mime,
             alt,
             bytes_len,
-            ..
+            data,
         } => {
             f.push_id(id);
-            render_image(f, &p, mime, alt.as_deref(), *bytes_len);
+            render_image(
+                f,
+                &p,
+                scope,
+                mime,
+                alt.as_deref(),
+                *bytes_len,
+                data.as_deref(),
+                width,
+                ctx.stage,
+            );
             f.pop_id();
         }
         UiNode::Progress {
@@ -516,15 +645,39 @@ fn render_node(
             render_progress(f, &p, message, *current, *total);
             f.pop_id();
         }
+        UiNode::Canvas {
+            id,
+            width: canvas_w,
+            height: canvas_h,
+            title,
+            description,
+            ops,
+        } => {
+            f.push_id(id);
+            render_canvas(
+                f,
+                &p,
+                scope,
+                *canvas_w,
+                *canvas_h,
+                title.as_deref(),
+                description.as_deref(),
+                ops,
+                width,
+                ctx,
+                actions,
+            );
+            f.pop_id();
+        }
         UiNode::Unknown => {} // handled before node dispatch
     }
 }
 
 fn render_key_values(f: &mut Frame<'_>, p: &Palette, items: &[UiKeyValue]) {
-    f.column().cross(Align::Stretch).gap(4.0).show(|f| {
+    f.column().items_stretch().gap(4.0).show(|f| {
         for (idx, item) in items.iter().enumerate() {
             f.push_id_int(idx as i64);
-            f.row().cross(Align::Start).gap(40.0).show(|f| {
+            f.row().items_start().gap(40.0).show(|f| {
                 f.text(&item.key)
                     .size(text::SMALL)
                     .color(p.faint)
@@ -555,7 +708,7 @@ fn render_table(
     truncated: bool,
 ) {
     f.column()
-        .cross(Align::Stretch)
+        .items_stretch()
         .gap(4.0)
         .padding(8.0)
         .bg(p.layer1)
@@ -712,7 +865,7 @@ fn render_list(
     actions: &mut Vec<UserAction>,
 ) {
     let p = &theme::palette(f);
-    f.column().cross(Align::Stretch).gap(4.0).show(|f| {
+    f.column().items_stretch().gap(4.0).show(|f| {
         if let Some(cap) = caption {
             f.text(cap)
                 .size(text::SMALL)
@@ -722,7 +875,7 @@ fn render_list(
         }
         for (idx, item) in items.iter().enumerate() {
             f.push_id_int(idx as i64);
-            let row = f.column().cross(Align::Stretch);
+            let row = f.column().items_stretch();
             let row = if cards {
                 row.gap(6.0)
                     .padding(10.0)
@@ -734,7 +887,7 @@ fn render_list(
                 row.gap(1.0)
             };
             row.show(|f| {
-                f.row().cross(Align::Start).gap(6.0).show(|f| {
+                f.row().items_start().gap(6.0).show(|f| {
                     let rank;
                     let prefix = match item.checked {
                         None if cards => {
@@ -810,40 +963,198 @@ fn render_list(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_image(
     f: &mut Frame<'_>,
     p: &Palette,
+    scope: &str,
     mime: &str,
     alt: Option<&str>,
     bytes_len: Option<usize>,
+    data: Option<&str>,
+    width: f32,
+    stage: &ViewStage,
 ) {
-    f.row()
-        .items_center()
-        .gap(8.0)
-        .padding_xy(10.0, 6.0)
+    let inner_w = (width - 20.0).max(1.0);
+    f.column()
+        .items_stretch()
+        .gap(6.0)
+        .padding_xy(10.0, 8.0)
         .bg(p.code_bg)
         .border(p.border_muted)
         .border_width(1.0)
         .corner_radii(metric::RADIUS_LG)
         .show(|f| {
-            f.badge(mime, 1, false);
-            if let Some(bytes) = bytes_len {
-                f.text(&format!("{bytes} B"))
-                    .size(text::MICRO)
-                    .family(FontFamily::Mono)
-                    .color(p.faint)
-                    .show();
+            let mut status_note: Option<&str> = None;
+            if let Some(encoded) = data.filter(|s| !s.is_empty()) {
+                match stage.paint_embedded_image(f, scope, mime, encoded, inner_w, 360.0) {
+                    TextureState::Ready => {}
+                    TextureState::Pending => status_note = Some("decoding image…"),
+                    TextureState::Failed(reason) => status_note = Some(reason),
+                    TextureState::Unsupported => {}
+                }
             }
-            if let Some(alt) = alt
-                && !alt.is_empty()
-            {
-                f.text(alt)
-                    .size(text::SMALL)
-                    .color(p.muted)
-                    .wrap(true)
-                    .flex(1.0)
-                    .show();
+            f.row().items_center().gap(8.0).show(|f| {
+                f.badge(mime, 1, false);
+                if let Some(bytes) = bytes_len {
+                    f.text(&format!("{bytes} B"))
+                        .size(text::MICRO)
+                        .family(FontFamily::Mono)
+                        .color(p.faint)
+                        .show();
+                }
+                if let Some(note) = status_note {
+                    f.text(note).size(text::MICRO).color(p.muted).show();
+                }
+                if let Some(alt) = alt
+                    && !alt.is_empty()
+                {
+                    f.text(alt)
+                        .size(text::SMALL)
+                        .color(p.muted)
+                        .wrap(true)
+                        .flex(1.0)
+                        .show();
+                }
+            });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_canvas(
+    f: &mut Frame<'_>,
+    p: &Palette,
+    scope: &str,
+    canvas_w: u32,
+    canvas_h: u32,
+    title: Option<&str>,
+    description: Option<&str>,
+    ops: &[UiCanvasOp],
+    width: f32,
+    ctx: ViewContext<'_>,
+    actions: &mut Vec<UserAction>,
+) {
+    let inner_w = (width - 20.0).max(1.0);
+    let (stage_w, stage_h) = fit_stage_size(canvas_w, canvas_h, inner_w);
+    let palette = CanvasPalette::from_palette(p);
+    let prepared = ctx.stage.prepare_canvas(
+        scope,
+        canvas_w,
+        canvas_h,
+        ops,
+        palette,
+        stage_w,
+        stage_h,
+        f.scale(),
+    );
+
+    f.column()
+        .items_stretch()
+        .gap(6.0)
+        .padding(10.0)
+        .bg(p.layer1)
+        .border(p.border_muted)
+        .border_width(1.0)
+        .corner_radii(metric::RADIUS_LG)
+        .show(|f| {
+            if title.is_some() || description.is_some() {
+                f.row().items_center().gap(8.0).show(|f| {
+                    if let Some(t) = title
+                        && !t.is_empty()
+                    {
+                        f.text(t)
+                            .size(text::UI)
+                            .weight(530.0)
+                            .color(p.text)
+                            .wrap(true)
+                            .flex(1.0)
+                            .show();
+                    }
+                    f.text(&format!("{canvas_w}×{canvas_h}"))
+                        .size(text::MICRO)
+                        .family(FontFamily::Mono)
+                        .color(p.faint)
+                        .show();
+                });
+                if let Some(desc) = description
+                    && !desc.is_empty()
+                {
+                    f.text(desc)
+                        .size(text::SMALL)
+                        .color(p.muted)
+                        .wrap(true)
+                        .show();
+                }
             }
+
+            f.stack()
+                .width(stage_w)
+                .height(stage_h)
+                .corner_radii(metric::RADIUS)
+                .bg(p.bg_base)
+                .border(p.border_muted)
+                .border_width(1.0)
+                .show(|f| {
+                    match &prepared {
+                        CanvasStageState::Vector { list, revision } => {
+                            f.viewport("canvas_viewport", Some(list), *revision)
+                                .size(stage_w, stage_h)
+                                .corner_radii(metric::RADIUS)
+                                .show();
+                        }
+                        CanvasStageState::RasterReady { key } => {
+                            let _ = ctx.stage.paint_raster_texture(
+                                f,
+                                *key,
+                                stage_w,
+                                stage_h,
+                                metric::RADIUS,
+                            );
+                        }
+                        CanvasStageState::Pending => {
+                            f.centered(stage_w, stage_h, |f| {
+                                f.text("Preparing canvas…")
+                                    .size(text::SMALL)
+                                    .color(p.faint)
+                                    .show();
+                            });
+                        }
+                        CanvasStageState::Failed(reason) => {
+                            f.centered(stage_w, stage_h, |f| {
+                                f.column().items_center().gap(6.0).show(|f| {
+                                    f.text(reason)
+                                        .size(text::SMALL)
+                                        .color(p.warning)
+                                        .max_width((stage_w - 16.0).max(1.0))
+                                        .wrap(true)
+                                        .show();
+                                    if f.action("Report to AI")
+                                        .id("report_canvas_failure")
+                                        .subtle()
+                                        .height(22.0)
+                                        .show()
+                                        .clicked
+                                    {
+                                        actions.push(UserAction::ReportUiRenderIssue {
+                                            scope: scope.to_string(),
+                                            reason: (*reason).to_string(),
+                                        });
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    if !matches!(prepared, CanvasStageState::Failed(_)) {
+                        render_labels(
+                            f,
+                            (stage_w, stage_h),
+                            (canvas_w, canvas_h),
+                            ops,
+                            palette,
+                            ctx.text_scale,
+                        );
+                    }
+                });
         });
 }
 
@@ -883,19 +1194,6 @@ fn render_progress(
                     .show();
             }
         });
-}
-
-fn format_numbered_lines(content: &str, start_line: Option<usize>) -> String {
-    let Some(base) = start_line else {
-        return content.to_string();
-    };
-    let start = base.max(1);
-    content
-        .lines()
-        .enumerate()
-        .map(|(i, line)| format!("{:>4} │ {line}", start.saturating_add(i)))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[cfg(test)]
@@ -1003,6 +1301,7 @@ mod tests {
             "fallback text",
         );
 
+        let stage = ViewStage::default();
         let mut actions = Vec::new();
         ui.frame(&input, |f| {
             render(
@@ -1010,8 +1309,10 @@ mod tests {
                 "call-1",
                 &view,
                 ViewContext {
+                    text_scale: 1.0,
                     state: &view_state,
                     plugins: &DesktopPlugins::default(),
+                    stage: &stage,
                 },
                 640.0,
                 &mut actions,
@@ -1025,6 +1326,7 @@ mod tests {
         let mut ui = Ui::headless().expect("headless optics ui");
         let input = Input::default();
         let view_state = UiViewState::default();
+        let stage = ViewStage::default();
         for raw in nuo_ui_view::CONFORMANCE_FIXTURES {
             let view: UiView = serde_json::from_str(raw).expect("fixture parses");
             assert!(view.is_valid(), "conformance fixture must satisfy limits");
@@ -1035,14 +1337,40 @@ mod tests {
                     "fixture",
                     &view,
                     ViewContext {
+                        text_scale: 1.0,
                         state: &view_state,
                         plugins: &DesktopPlugins::default(),
+                        stage: &stage,
                     },
                     640.0,
                     &mut actions,
                 );
             });
             assert!(actions.is_empty());
+        }
+        // Let background canvas encoding settle and verify zero overflow on second frame.
+        stage.flush_for_test();
+        for raw in nuo_ui_view::CONFORMANCE_FIXTURES {
+            let view: UiView = serde_json::from_str(raw).expect("fixture parses");
+            let mut actions = Vec::new();
+            ui.frame(&input, |f| {
+                render(
+                    f,
+                    "fixture",
+                    &view,
+                    ViewContext {
+                        text_scale: 1.0,
+                        state: &view_state,
+                        plugins: &DesktopPlugins::default(),
+                        stage: &stage,
+                    },
+                    640.0,
+                    &mut actions,
+                );
+            });
+            assert!(actions.is_empty());
+            assert!(ui.stats().overflow.is_empty());
+            assert_eq!(ui.stats().duplicate_count, 0);
         }
     }
 
@@ -1054,14 +1382,17 @@ mod tests {
         let mut ui = Ui::headless().unwrap();
         let mut actions = Vec::new();
         let state = UiViewState::default();
+        let stage = ViewStage::default();
         ui.frame(&Input::new((width, 900.0), 1.0 / 60.0), |f| {
             render(
                 f,
                 "call",
                 view,
                 ViewContext {
+                    text_scale: 1.0,
                     state: &state,
                     plugins,
+                    stage: &stage,
                 },
                 width,
                 &mut actions,

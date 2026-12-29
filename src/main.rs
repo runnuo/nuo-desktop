@@ -224,15 +224,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Application::request_frame();
             false
         })
-        .on_start(|host| {
+        .on_start(|mut host| {
             window::window_set_min_size(760, 520);
-            desktop.borrow_mut().0.listing_images.start(&host);
+            desktop.borrow_mut().0.listing_images.start(&mut host);
+            desktop.borrow_mut().0.view_stage.start(&mut host);
             desktop.borrow_mut().0.capture_textures.start(host);
             true
         })
         .on_stop(|_host| {
             let (state, bridge) = &mut *desktop.borrow_mut();
             state.listing_images.stop();
+            state.view_stage.stop();
             state.capture_textures.stop();
             // Let pending saves finish before writing the final window state.
             if let Err(err) = bridge.shutdown_blocking() {

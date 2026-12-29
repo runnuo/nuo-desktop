@@ -4,7 +4,6 @@ use crate::state::{
     ActiveBackendKind, AppState, ConnectionChange as Change, ConnectionPage as Page,
     ConnectionState, RunMode, UserAction,
 };
-use crate::ui::hints::Hint;
 use crate::ui::{
     flex_spacer,
     layout::{TITLEBAR_H, text},
@@ -77,13 +76,13 @@ pub(super) fn show(
         f.row().items_center().gap(4.).show(|f| {
             if page != Page::Modes && pending.is_none() {
                 if f.icon_action("back", state.icons.chevron_left).subtle()
-                    .size(28., 28.).show().hint(&state.hints, "Back").clicked {
+                    .size(28., 28.).tooltip("Back").show().clicked {
                     navigate(state, back);
                 }
             } else { f.spacer(6.); }
             f.text(title).size(15.).weight(640.).color(p.text).flex(1.).show();
             if f.icon_action("dismiss", state.icons.close).subtle()
-                .size(28., 28.).show().hint(&state.hints, "Close").clicked {
+                .size(28., 28.).tooltip("Close").show().clicked {
                 actions.push(UserAction::CloseTopOverlay);
             }
         });
@@ -151,7 +150,7 @@ fn modes(state: &mut AppState, f: &mut Frame<'_>, p: &Palette, actions: &mut Vec
         _ => "Connect to a Nuo server",
     };
     let mut selected = None;
-    f.column().gap(4.).cross(Align::Stretch).show(|f| {
+    f.column().gap(4.).items_stretch().show(|f| {
         for (mode, icon, hint) in [
             (
                 RunMode::Standalone,
@@ -185,7 +184,7 @@ fn modes(state: &mut AppState, f: &mut Frame<'_>, p: &Palette, actions: &mut Vec
                 )
                 .show(|f| {
                     f.icon(icon, 34.);
-                    f.column().flex(1.).cross(Align::Stretch).gap(3.).show(|f| {
+                    f.column().flex(1.).items_stretch().gap(3.).show(|f| {
                         f.text(mode.label())
                             .size(14.)
                             .weight(600.)
@@ -318,7 +317,7 @@ fn client(
         return;
     }
 
-    f.column().cross(Align::Stretch).gap(7.).show(|f| {
+    f.column().items_stretch().gap(7.).show(|f| {
         f.row().items_center().height(27.).show(|f| {
             f.text("Server address")
                 .size(text::SMALL)
@@ -466,7 +465,7 @@ fn profiles(
     let row_h = 56. * state.text_scale.max(1.);
     let height = (state.profiles.len() as f32 * row_h).min(available.min(300.));
     f.scroll_area("server_list").height(height).show(|f| {
-        f.column().cross(Align::Stretch).show(|f| {
+        f.column().items_stretch().show(|f| {
             for (i, server) in state.profiles.iter().enumerate() {
                 f.push_id_int(i as i64);
                 f.row().items_center().gap(6.).height(row_h).show(|f| {
@@ -477,7 +476,7 @@ fn profiles(
                         .gap(3.)
                         .padding(8.)
                         .corner_radii(9.)
-                        .cross(Align::Stretch)
+                        .items_stretch()
                         .style(Style::new().with_bg_hover(p.hover))
                         .show(|f| {
                             f.text(&server.name)
@@ -503,8 +502,8 @@ fn profiles(
                     if f.icon_action("delete_profile", state.icons.trash)
                         .size(30., 30.)
                         .subtle()
+                        .tooltip("Delete profile")
                         .show()
-                        .hint(&state.hints, "Delete profile")
                         .clicked
                     {
                         actions.push(UserAction::DeleteRemoteProfile(server.name.clone()));
@@ -594,7 +593,7 @@ mod tests {
             assert!(click_named(&mut ui, &mut state, "WebSocket").is_empty());
             assert_eq!(state.active_kind(), Some(kind));
             assert_eq!(
-                click_named(&mut ui, &mut state, "Extensions"),
+                click_named(&mut ui, &mut state, "Marketplace"),
                 [UserAction::CloseTopOverlay]
             );
         }
