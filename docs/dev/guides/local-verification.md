@@ -114,3 +114,12 @@ Review the run mode selector, Socket and WebSocket setup, the dark workspace wit
 The [hover preview](../screenshots/hover.png) places the pointer 60% across the Marketplace row and waits for the hint. The native capture omits the system cursor.
 
 The preview test clicks the thread filter and editor in both themes. It compares pixels along the right edge to catch background or focus changes away from the caret and checks that the workspace menu opens inside the viewport.
+
+## Linked development checkout
+
+Keep machine-specific paths in `.cargo/config.toml` in the linked
+worktree. The shared `.cargo/local.toml.example` is a setup template.
+When upgrading, preserve any edits to the old template in the ignored
+copy before pulling. Check `git check-ignore -v .cargo/config.toml`
+and review `git diff --cached -- .cargo Cargo.lock` before promoting changes
+to `main`.

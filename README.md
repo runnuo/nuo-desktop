@@ -379,7 +379,7 @@ Cargo resolves the Nuo libraries and Optics from release tags. The default build
 
 The runtime uses the UI and window APIs re-exported by `optics-app`. The build script uses `optics-build` from the same tag to relay native library paths. Keep the native libraries and Rust crates on the same version.
 
-The linked development checkout uses shared libraries from `../../optics/build`. Prepare them with `meson setup ../../optics/build ../../optics -Ddefault_library=both -Dtests=false -Dexamples=false` once and `meson compile -C ../../optics/build` after native changes. After an Optics upgrade, align the Optics patch and environment entries in `.cargo/config.toml` with [the local template](.cargo/nuo-local.toml), run `python3 scripts/dev.py setup` and rebuild the desktop binary. Reinstall any local copy that still depends on the previous version.
+The linked development checkout uses shared libraries from `../../optics/build`. Prepare them with `meson setup ../../optics/build ../../optics -Ddefault_library=both -Dtests=false -Dexamples=false` once and `meson compile -C ../../optics/build` after native changes. After an Optics upgrade, align the Optics patch and environment entries in `.cargo/config.toml` with [the local template](.cargo/local.toml.example), run `python3 scripts/dev.py setup` and rebuild the desktop binary. Reinstall any local copy that still depends on the previous version.
 
 ```bash
 # Run unit + headless UI + embedded backend tests

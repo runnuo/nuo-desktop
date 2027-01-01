@@ -5,7 +5,7 @@
 /.nuo
 
 /.cargo/*
-!/.cargo/nuo-local.toml
+!/.cargo/local.toml.example
 
 # Local tests in the vendored library
 /vendor/magimark/target/
